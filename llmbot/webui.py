@@ -59,17 +59,18 @@ def _memory_router(
         for mem in all_memories:
             grouped.setdefault(mem["user_id"], []).append(mem)
         return templates.TemplateResponse(
+            request,
             "memories.html",
-            {"request": request, "grouped": grouped, "categories": _CATEGORIES},
+            {"grouped": grouped, "categories": _CATEGORIES},
         )
 
     @router.get("/new", response_class=HTMLResponse)
     async def memory_new_form(request: Request, error: str = "") -> HTMLResponse:
         """Render the create-memory form."""
         return templates.TemplateResponse(
+            request,
             "memory_form.html",
             {
-                "request": request,
                 "memory": None,
                 "categories": _CATEGORIES,
                 "error": error,
@@ -105,9 +106,9 @@ def _memory_router(
         if mem is None:
             return HTMLResponse("Memory not found", status_code=404)
         return templates.TemplateResponse(
+            request,
             "memory_form.html",
             {
-                "request": request,
                 "memory": mem,
                 "categories": _CATEGORIES,
                 "error": error,
@@ -152,14 +153,14 @@ def _loop_router(  # noqa: C901
         """List all loops."""
         loops = memory_store.list_loops()
         return templates.TemplateResponse(
-            "loops.html", {"request": request, "loops": loops, "msg": msg}
+            request, "loops.html", {"loops": loops, "msg": msg}
         )
 
     @router.get("/new", response_class=HTMLResponse)
     async def loop_new_form(request: Request, error: str = "") -> HTMLResponse:
         """Render the create-loop form."""
         return templates.TemplateResponse(
-            "loop_form.html", {"request": request, "loop": None, "error": error}
+            request, "loop_form.html", {"loop": None, "error": error}
         )
 
     @router.post("/new")
@@ -203,7 +204,7 @@ def _loop_router(  # noqa: C901
         if loop is None:
             return HTMLResponse("Loop not found", status_code=404)
         return templates.TemplateResponse(
-            "loop_form.html", {"request": request, "loop": loop, "error": error}
+            request, "loop_form.html", {"loop": loop, "error": error}
         )
 
     @router.post("/{loop_id}/edit")
@@ -309,7 +310,7 @@ def _channel_router(  # noqa: C901
         """List all channels with summary previews."""
         channels = memory_store.get_all_channel_summaries()
         return templates.TemplateResponse(
-            "channels.html", {"request": request, "channels": channels}
+            request, "channels.html", {"channels": channels}
         )
 
     @router.get("/{channel_id}", response_class=HTMLResponse)
@@ -321,9 +322,9 @@ def _channel_router(  # noqa: C901
         if summary is None and not history:
             return HTMLResponse("Channel not found", status_code=404)
         return templates.TemplateResponse(
+            request,
             "channel_detail.html",
             {
-                "request": request,
                 "channel_id": channel_id,
                 "summary": summary or "",
                 "history": history,
@@ -409,8 +410,9 @@ def _tool_call_log_router(
         if log is None:
             return HTMLResponse("Tool call log not found", status_code=404)
         return templates.TemplateResponse(
+            request,
             "tool_call_detail.html",
-            {"request": request, "log": log},
+            {"log": log},
         )
 
     return router
@@ -441,9 +443,9 @@ def create_app(memory_store: MemoryStore, backend: LLMBackend | None = None) -> 
         loops = memory_store.list_loops()
         channels = memory_store.get_all_channel_summaries()
         return templates.TemplateResponse(
+            request,
             "dashboard.html",
             {
-                "request": request,
                 "memory_count": len(memories),
                 "loop_count": len(loops),
                 "channel_count": len(channels),
