@@ -1,9 +1,11 @@
+# Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
 """MCP client integration for llmbot."""
 
 import logging
 import types
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from mcp import ClientSession, StdioServerParameters  # type: ignore[import-not-found]
 from mcp.client.stdio import stdio_client  # type: ignore[import-not-found]
@@ -23,7 +25,7 @@ class LlmbotMCPClient:
         self.session: ClientSession | None = None
         self._mcp_context: Any = None
 
-    async def __aenter__(self) -> "LlmbotMCPClient":
+    async def __aenter__(self) -> Self:
         """Async context manager entry."""
         await self.connect()
         return self

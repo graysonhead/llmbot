@@ -1,3 +1,5 @@
+# Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop management and Discord info tools for llmbot.
 
 Frequency format (all times are UTC):

@@ -1,3 +1,5 @@
+# Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CalDAV tools for calendar event and task CRUD operations."""
 
 import logging

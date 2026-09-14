@@ -1,3 +1,5 @@
+# Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Test suite for llmbot tools."""
 # ruff: noqa: S101, ANN201, D400, PLR2004, E402, ERA001, PGH003
 # type: ignore

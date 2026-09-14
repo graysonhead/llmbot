@@ -4,6 +4,22 @@ with lib;
 
 let
   cfg = config.services.llmbot;
+
+  # Jinja2 3.1.6 has a cache-key regression (tuple containing a dict →
+  # unhashable). Pin to 3.1.5 until a fixed version lands in nixpkgs.
+  jinja2-fixed = pkgs.python3Packages.buildPythonPackage {
+    pname = "jinja2";
+    version = "3.1.5";
+    format = "pyproject";
+    src = pkgs.fetchPypi {
+      pname = "jinja2";
+      version = "3.1.5";
+      hash = "sha256-j+//jcMDTie7gNZ8Zx64qbxCTA70wIJu2/8wTM7/Q7s=";
+    };
+    build-system = with pkgs.python3Packages; [ flit-core ];
+    dependencies = with pkgs.python3Packages; [ markupsafe babel ];
+    doCheck = false;
+  };
 in
 {
   options.services.llmbot = {
@@ -26,13 +42,12 @@ in
           google-auth
           google-auth-oauthlib
           icalendar
-          jinja2
           mcp
           ollama
           python-multipart
           requests
           uvicorn
-        ];
+        ] ++ [ jinja2-fixed ];
       };
       description = "The llmbot package to use.";
     };

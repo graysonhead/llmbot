@@ -1,3 +1,5 @@
+# Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Google Calendar tools (wife's account) via CalDAV with OAuth 2.0.
 
 Reads the CalDAV endpoint from GCAL_URL and authenticates using Google OAuth 2.0

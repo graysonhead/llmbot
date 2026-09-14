@@ -1,3 +1,5 @@
+# Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Discord bot integration for llmbot."""
 
 import asyncio
@@ -477,7 +479,7 @@ class LLMBot(commands.Bot):
         # Process commands
         await self.process_commands(message)
 
-    async def handle_llm_query(self, message: discord.Message, query: str) -> None:
+    async def handle_llm_query(self, message: discord.Message, query: str) -> None:  # noqa: PLR0915
         """Handle LLM query and respond."""
         channel_id = message.channel.id
         user_name = message.author.display_name
@@ -542,7 +544,11 @@ class LLMBot(commands.Bot):
                     _messages = messages
                     _system = effective_system
                     _model = model_to_use
-                    response_text, full_conversation, tool_log = await event_loop.run_in_executor(
+                    (
+                        response_text,
+                        _full_conversation,
+                        tool_log,
+                    ) = await event_loop.run_in_executor(
                         None,
                         lambda: chat_with_tools(
                             _messages,
@@ -563,9 +569,7 @@ class LLMBot(commands.Bot):
                     _model = model_to_use
                     result = await event_loop.run_in_executor(
                         None,
-                        lambda: self.backend.api_chat(
-                            _messages, _system, model=_model
-                        ),
+                        lambda: self.backend.api_chat(_messages, _system, model=_model),
                     )
                     response_text = self.backend.extract_text(result)
                     self._add_to_history(

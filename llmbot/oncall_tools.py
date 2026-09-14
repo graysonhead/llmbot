@@ -1,3 +1,5 @@
+# Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
 """On-call calendar tools for Grayson's PagerDuty webcal feed."""
 
 import logging

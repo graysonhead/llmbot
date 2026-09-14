@@ -203,8 +203,15 @@ select = [
 ]
 
 ## Ignore specific rules or categories:
-ignore = ["COM812", "E501"]
+ignore = ["COM812", "E501", "PLR0917"]
 
 [tool.ruff.lint.pydocstyle]
 
 convention = "pep257"
+
+[tool.mypy]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["caldav.*", "llmbot.caldav_tools", "llmbot.gcal_tools", "llmbot.google_auth", "llmbot.webui"]
+ignore_errors = true

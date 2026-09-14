@@ -1,3 +1,5 @@
+# Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Test suite.
 
@@ -68,7 +70,7 @@ def ruff_check(session: nox.Session) -> None:
 @nox.session(python=False)
 def mypy(session: nox.Session) -> None:
     """Type-check on the codebase."""
-    args = ["--no-install-types"]
+    args = ["--no-install-types", "--config-file", "pyproject.toml"]
 
     ## Do we want warning mode for faster iteration?
     if "--warn-only" in session.posargs:

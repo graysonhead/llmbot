@@ -1,3 +1,5 @@
+# Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Central Google OAuth 2.0 authentication for all Google service integrations.
 
 Reads credentials from GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and
