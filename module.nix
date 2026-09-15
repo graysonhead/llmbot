@@ -98,7 +98,7 @@ in
     parentalControlsUrl = mkOption {
       type = types.str;
       description = "Base URL of the parental-controls API service.";
-      default = "http://parental-controls.graysonhead.net";
+      default = "https://parental-controls.graysonhead.net";
     };
 
     systemMessage = mkOption {
