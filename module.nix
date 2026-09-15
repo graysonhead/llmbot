@@ -95,6 +95,12 @@ in
       default = "http://localhost:8080/search";
     };
 
+    parentalControlsUrl = mkOption {
+      type = types.str;
+      description = "Base URL of the parental-controls API service.";
+      default = "http://parental-controls.graysonhead.net";
+    };
+
     systemMessage = mkOption {
       type = types.nullOr types.str;
       description = "Additional system message content to append to the default system message.";
@@ -179,6 +185,7 @@ in
           "LLMBOT_MODEL=${cfg.model}"
           "REQUEST_TIMEOUT=${toString cfg.requestTimeout}"
           "SEARXNG_URL=${cfg.searxngUrl}"
+          "PARENTAL_CONTROLS_URL=${cfg.parentalControlsUrl}"
         ] ++ optionals (cfg.discordToken != "") [
           "DISCORD_BOT_TOKEN=${cfg.discordToken}"
         ] ++ optionals (cfg.systemMessage != null) [

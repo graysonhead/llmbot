@@ -4,13 +4,21 @@
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    parental-controls.url = "github:graysonhead/parental-controls";
   };
 
-  outputs = { self, nixpkgs, flake-utils, ... }:
+  outputs = { self, nixpkgs, flake-utils, parental-controls, ... }:
     {
       # Export the NixOS module
       nixosModules.default = import ./module.nix;
       nixosModule = self.nixosModules.default;
+
+      checks.x86_64-linux.parental-controls-integration =
+        import ./nix/tests/parental-controls.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          inherit parental-controls;
+          llmbot = self.packages.x86_64-linux.llmbot;
+        };
     } //
     flake-utils.lib.eachDefaultSystem (system:
       let

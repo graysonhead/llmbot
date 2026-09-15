@@ -19,6 +19,10 @@ from .loop_tools import (
     LOOP_TOOLS,
 )
 from .oncall_tools import ONCALL_TOOL_FUNCTIONS, ONCALL_TOOLS
+from .parental_controls_tools import (
+    PARENTAL_CONTROLS_TOOL_FUNCTIONS,
+    PARENTAL_CONTROLS_TOOLS,
+)
 
 if TYPE_CHECKING:
     from .backends import LLMBackend
@@ -405,6 +409,7 @@ TOOLS = [
     *IMAP_TOOLS,
     *ONCALL_TOOLS,
     *LOOP_TOOLS,
+    *PARENTAL_CONTROLS_TOOLS,
     {
         "type": "function",
         "function": {
@@ -606,6 +611,7 @@ TOOL_FUNCTIONS: dict[str, Callable[..., Any]] = {
     **IMAP_TOOL_FUNCTIONS,
     **ONCALL_TOOL_FUNCTIONS,
     **LOOP_TOOL_FUNCTIONS,
+    **PARENTAL_CONTROLS_TOOL_FUNCTIONS,
 }
 
 # Tools available during loop *execution* — excludes loop management tools so the

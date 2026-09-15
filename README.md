@@ -12,7 +12,7 @@ An LLM Gateway for Discord that connects Discord users to Large Language Models 
 ### Features
 
 - **Multiple backends** - Connect to a local Ollama instance or the Anthropic Claude API
-- **Tool use** - Built-in tools for arithmetic, time, web search (via SearXNG), METAR weather data, and letter counting
+- **Tool use** - Built-in tools for arithmetic, time, web search (via SearXNG), METAR weather data, letter counting, calendars (CalDAV/Google Calendar), on-call status, and parental-controls access overrides
 - **Multi-channel support** - Responds when mentioned in servers/groups or to any message in DMs
 - **Model selection** - Users can specify models per-message with `!model=<model_name>` syntax
 - **User awareness** - Formats messages with usernames so the LLM can distinguish between users
