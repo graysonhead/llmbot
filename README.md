@@ -12,7 +12,8 @@ An LLM Gateway for Discord that connects Discord users to Large Language Models 
 ### Features
 
 - **Multiple backends** - Connect to a local Ollama instance or the Anthropic Claude API
-- **Tool use** - Built-in tools for arithmetic, time, web search (via SearXNG), METAR weather data, letter counting, calendars (CalDAV/Google Calendar), on-call status, and parental-controls access overrides
+- **Tool use** - Built-in tools for arithmetic, time, web search (via SearXNG), METAR weather data, letter counting, calendars (CalDAV/Google Calendar), and on-call status
+- **Plugins** - Other packages can supply extra tools (see [Plugins](#plugins))
 - **Multi-channel support** - Responds when mentioned in servers/groups or to any message in DMs
 - **Model selection** - Users can specify models per-message with `!model=<model_name>` syntax
 - **User awareness** - Formats messages with usernames so the LLM can distinguish between users
@@ -92,6 +93,106 @@ A system module is available for running llmbot as a systemd service. Import the
 DISCORD_BOT_TOKEN=your-discord-bot-token
 ```
 
+## Plugins
+
+Plugins add tools without llmbot depending on them. A plugin is a Python package that declares an entry point in the `llmbot.plugins` group:
+
+```toml
+[project.entry-points."llmbot.plugins"]
+my-plugin = "my_package:register"
+```
+
+llmbot loads every installed plugin at startup and calls `register(settings)` with that plugin's settings. The function returns a dict:
+
+```python
+def register(settings: dict) -> dict:
+    return {
+        "tools": [...],            # OpenAI/Ollama-style function definitions
+        "functions": {...},        # tool name -> synchronous callable
+        "system_prompt": "...",    # optional, appended to the system message
+    }
+```
+
+Plugins don't import llmbot. If `register` raises, llmbot logs the error and skips that plugin. A tool name that's already in use is a fatal startup error. Settings are read from a JSON file keyed by plugin name (`--plugin-config` / `LLMBOT_PLUGIN_CONFIG`), and plugins without an entry get `{}`. Run `llmbot plugins` to see what loaded.
+
+### Enabling a plugin on NixOS
+
+1. Add the plugin's flake as an input next to llmbot.
+2. Add an entry under `services.llmbot.plugins`. The attribute name must be exactly the plugin's entry-point name. For parental-controls that's `parental-controls`.
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    llmbot.url = "github:graysonhead/llmbot";
+    parental-controls.url = "github:graysonhead/parental-controls";
+  };
+
+  outputs = { self, nixpkgs, llmbot, parental-controls }: {
+    nixosConfigurations.yourhostname = nixpkgs.lib.nixosSystem {
+      modules = [
+        llmbot.nixosModules.default
+        {
+          services.llmbot = {
+            enable = true;
+            environmentFile = "/etc/llmbot/secrets.env";
+
+            plugins.parental-controls = {
+              # Note: no `.${system}` and no parentheses. This is a function,
+              # and llmbot calls it with its own Python package set.
+              package = parental-controls.lib.llmbotPlugin;
+              settings.url = "http://127.0.0.1:8000";
+            };
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+Options for each `services.llmbot.plugins.<name>` entry:
+
+| Option | Type | Description |
+|---|---|---|
+| `package` | function | Function from a Python package set to the plugin package, e.g. `parental-controls.lib.llmbotPlugin`. Required. |
+| `settings` | JSON-compatible attrset | Passed to the plugin's `register(settings)`. The plugin's docs list the keys it reads. Default `{}`. |
+| `environmentFile` | path or null | Extra environment file for this plugin's secrets (API tokens etc.), loaded into the llmbot service. Default `null`. |
+
+**Secrets:** `settings` is written to a world-readable JSON file in `/nix/store`, so never put tokens there. Put them in the plugin's `environmentFile` (for example an agenix or sops secret) and have the plugin read them from environment variables.
+
+**Checking that it loaded:** after `nixos-rebuild switch`, look at the service log:
+
+```sh
+journalctl -u llmbot | grep -i plugin
+# Loaded plugin 'parental-controls' with 5 tools: pc_list_children, ...
+```
+
+If you see `Plugin 'x' is configured but not installed`, the attribute name doesn't match the plugin's entry-point name. If you see `Failed to load plugin 'x'`, the traceback that follows comes from the plugin's own `register()`.
+
+### Publishing a plugin from your own flake
+
+1. Put the plugin's Python package in your repo, keeping its dependencies small. Every dependency ends up in llmbot's Python environment.
+2. Declare the entry point in its `pyproject.toml`, as shown above.
+3. Export a builder function as `lib.llmbotPlugin` from your flake:
+
+```nix
+outputs = { self, nixpkgs, ... }: {
+  lib.llmbotPlugin = ps: ps.buildPythonPackage {
+    pname = "llmbot-my-plugin";
+    version = "0.1.0";
+    format = "pyproject";
+    src = ./llmbot-plugin;
+    build-system = [ ps.setuptools ];
+    dependencies = [ ps.requests ];
+  };
+};
+```
+
+The plugin is exported as a function, not a built package, because it has to run in the same interpreter as llmbot. If your flake built it against its own nixpkgs, the Python version could differ from llmbot's and the plugin would fail to import. A function taking `ps` gets built against whatever Python llmbot uses, so you also don't need any `inputs.*.follows`.
+
+For a working example, see `llmbot-plugin/` and `nix/tests/llmbot-plugin.nix` in the parental-controls repo. Its NixOS test loads the plugin through llmbot's real loader. `nix/tests/plugin-loading.nix` in this repo shows the minimal version.
+
 ## Usage
 
 ### CLI Query
@@ -160,6 +261,7 @@ Examples:
 | `--context-length` | `2048` | Ollama context window size |
 | `--searxng-url` | `http://localhost:8080/search` | SearXNG URL for web search tool |
 | `--no-tools` | off | Disable tool calling |
+| `--plugin-config` | `$LLMBOT_PLUGIN_CONFIG` | JSON file of per-plugin settings |
 
 #### `llmbot discord`
 
@@ -170,7 +272,8 @@ Same backend/model flags as `query`, plus:
 | `--timeout` | `15.0` | Request timeout in seconds |
 | `--context-length` | `2048` | Max tokens for history trimming (also sets Ollama `num_ctx`) |
 | `--system-message-file` | — | Path to file with extra system prompt content |
-| `--no-tools` | off | Disable tool calling |
+| `--no-tools` | off | Disable tool calling (also skips loading plugins) |
+| `--plugin-config` | `$LLMBOT_PLUGIN_CONFIG` | JSON file of per-plugin settings |
 
 ## Develop
 

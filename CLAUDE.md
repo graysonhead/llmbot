@@ -41,6 +41,7 @@ nix develop
 ### Package Structure
 - `llmbot/cli.py` - Main CLI entry point using Click
 - `llmbot/utils.py` - Utility functions (currently contains safe_divide)
+- `llmbot/plugins.py` - Plugin discovery via the `llmbot.plugins` entry-point group
 - `llmbot/resources/` - Package resources including help text
 - `tests/` - Test suite with pytest
 

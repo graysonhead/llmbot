@@ -19,13 +19,11 @@ from .loop_tools import (
     LOOP_TOOLS,
 )
 from .oncall_tools import ONCALL_TOOL_FUNCTIONS, ONCALL_TOOLS
-from .parental_controls_tools import (
-    PARENTAL_CONTROLS_TOOL_FUNCTIONS,
-    PARENTAL_CONTROLS_TOOLS,
-)
+from .plugins import PluginToolCollisionError
 
 if TYPE_CHECKING:
     from .backends import LLMBackend
+    from .plugins import LoadedPlugin
 
 logger = logging.getLogger(__name__)
 
@@ -409,7 +407,6 @@ TOOLS = [
     *IMAP_TOOLS,
     *ONCALL_TOOLS,
     *LOOP_TOOLS,
-    *PARENTAL_CONTROLS_TOOLS,
     {
         "type": "function",
         "function": {
@@ -611,7 +608,6 @@ TOOL_FUNCTIONS: dict[str, Callable[..., Any]] = {
     **IMAP_TOOL_FUNCTIONS,
     **ONCALL_TOOL_FUNCTIONS,
     **LOOP_TOOL_FUNCTIONS,
-    **PARENTAL_CONTROLS_TOOL_FUNCTIONS,
 }
 
 # Tools available during loop *execution* — excludes loop management tools so the
@@ -624,6 +620,46 @@ LOOP_EXECUTION_TOOL_FUNCTIONS: dict[str, Callable[..., Any]] = {
     **{k: v for k, v in TOOL_FUNCTIONS.items() if k not in LOOP_TOOL_FUNCTIONS},
     **LOOP_SELF_TOOL_FUNCTIONS,
 }
+
+# Tool name -> name of the plugin that provided it. Built-in tools are absent.
+# Kept so per-plugin access control can filter tools later.
+TOOL_PLUGIN: dict[str, str] = {}
+
+
+def register_plugins(plugins: list["LoadedPlugin"]) -> str | None:
+    """Merge plugin tools into the global tool registries.
+
+    The registries are extended in place because other modules import them
+    by reference.
+
+    Args:
+        plugins: Plugins returned by :func:`llmbot.plugins.load_plugins`.
+
+    Returns:
+        The plugins' system prompts joined together, or None if there are none.
+
+    Raises:
+        PluginToolCollisionError: If a plugin tool name is already taken by a
+            built-in tool or another plugin.
+    """
+    for plugin in plugins:
+        for name in plugin.tool_names:
+            if name in TOOL_FUNCTIONS:
+                owner = (
+                    f"plugin {TOOL_PLUGIN[name]!r}"
+                    if name in TOOL_PLUGIN
+                    else "a built-in tool"
+                )
+                msg = f"plugin {plugin.name!r} tool {name!r} collides with {owner}"
+                raise PluginToolCollisionError(msg)
+            TOOL_PLUGIN[name] = plugin.name
+            TOOL_FUNCTIONS[name] = plugin.functions[name]
+            LOOP_EXECUTION_TOOL_FUNCTIONS[name] = plugin.functions[name]
+        TOOLS.extend(plugin.tools)
+        LOOP_EXECUTION_TOOLS.extend(plugin.tools)
+
+    prompts = [p.system_prompt for p in plugins if p.system_prompt]
+    return "\n\n".join(prompts) if prompts else None
 
 
 def call_tool(tool_name: str, arguments: dict[str, Any]) -> str:

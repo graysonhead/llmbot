@@ -5,6 +5,54 @@ with lib;
 let
   cfg = config.services.llmbot;
 
+  jsonFormat = pkgs.formats.json { };
+
+  # Python env containing llmbot plus every configured plugin. Plugins are
+  # builder functions so they're built against llmbot's own package set.
+  pythonEnv = cfg.package.pythonModule.withPackages (ps:
+    [ cfg.package ] ++ mapAttrsToList (_: p: p.package ps) cfg.plugins);
+
+  pluginConfig = jsonFormat.generate "llmbot-plugins.json"
+    (mapAttrs (_: p: p.settings) cfg.plugins);
+
+  pluginModule = types.submodule {
+    options = {
+      package = mkOption {
+        type = types.functionTo types.package;
+        description = ''
+          Function from a Python package set (e.g. python3Packages) to the
+          plugin's Python package. Plugin flakes export this as
+          `lib.llmbotPlugin`. Pass the function itself, not a built package:
+          llmbot calls it with its own package set so the plugin matches
+          llmbot's Python interpreter. The package must declare an entry
+          point in the `llmbot.plugins` group named after this plugin's
+          attribute name.
+        '';
+        example = literalExpression "inputs.parental-controls.lib.llmbotPlugin";
+      };
+
+      settings = mkOption {
+        type = jsonFormat.type;
+        default = { };
+        description = ''
+          Settings passed to the plugin's register() function. They are
+          written to a world-readable file in the Nix store, so put secrets
+          in `environmentFile` instead.
+        '';
+        example = { url = "http://127.0.0.1:8000"; };
+      };
+
+      environmentFile = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = ''
+          Environment file with secrets for this plugin (e.g. an agenix
+          secret). It's loaded into the llmbot service's environment.
+        '';
+      };
+    };
+  };
+
   # Jinja2 3.1.6 has a cache-key regression (tuple containing a dict →
   # unhashable). Pin to 3.1.5 until a fixed version lands in nixpkgs.
   jinja2-fixed = pkgs.python3Packages.buildPythonPackage {
@@ -22,6 +70,16 @@ let
   };
 in
 {
+  imports = [
+    (mkRemovedOptionModule [ "services" "llmbot" "parentalControlsUrl" ] ''
+      Parental controls is now a plugin. Configure it with
+      services.llmbot.plugins.parental-controls = {
+        package = parental-controls.lib.llmbotPlugin;
+        settings.url = "...";
+      };
+    '')
+  ];
+
   options.services.llmbot = {
     enable = mkEnableOption "llmbot Discord LLM gateway service";
 
@@ -95,10 +153,23 @@ in
       default = "http://localhost:8080/search";
     };
 
-    parentalControlsUrl = mkOption {
-      type = types.str;
-      description = "Base URL of the parental-controls API service.";
-      default = "https://parental-controls.graysonhead.net";
+    plugins = mkOption {
+      type = types.attrsOf pluginModule;
+      default = { };
+      description = ''
+        llmbot plugins that provide extra tools. Each attribute name must match
+        the plugin's `llmbot.plugins` entry-point name. A name that doesn't
+        match is logged as "configured but not installed" at startup. See the
+        README's Plugins section for details.
+      '';
+      example = literalExpression ''
+        {
+          parental-controls = {
+            package = inputs.parental-controls.lib.llmbotPlugin;
+            settings.url = "http://127.0.0.1:8000";
+          };
+        }
+      '';
     };
 
     systemMessage = mkOption {
@@ -185,7 +256,7 @@ in
           "LLMBOT_MODEL=${cfg.model}"
           "REQUEST_TIMEOUT=${toString cfg.requestTimeout}"
           "SEARXNG_URL=${cfg.searxngUrl}"
-          "PARENTAL_CONTROLS_URL=${cfg.parentalControlsUrl}"
+          "LLMBOT_PLUGIN_CONFIG=${pluginConfig}"
         ] ++ optionals (cfg.discordToken != "") [
           "DISCORD_BOT_TOKEN=${cfg.discordToken}"
         ] ++ optionals (cfg.systemMessage != null) [
@@ -193,7 +264,8 @@ in
         ];
 
         # Load secrets from files
-        EnvironmentFile = mkIf (cfg.environmentFile != null) cfg.environmentFile;
+        EnvironmentFile = optional (cfg.environmentFile != null) cfg.environmentFile
+          ++ filter (f: f != null) (mapAttrsToList (_: p: p.environmentFile) cfg.plugins);
         
         # Load credentials from files using systemd's LoadCredential
         LoadCredential = mkIf (cfg.discordTokenFile != null) [
@@ -211,7 +283,7 @@ in
       in ''
         ${credentialSetup}
         ${systemMessageFileSetup}
-        exec ${cfg.package}/bin/llmbot discord
+        exec ${pythonEnv}/bin/llmbot discord
       '';
     };
   };

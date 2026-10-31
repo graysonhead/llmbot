@@ -15,7 +15,14 @@ from .discord_bot import start_discord_bot
 from .gcal_tools import get_gcal_context
 from .mcp import start_mcp_server  # type: ignore[import-untyped]
 from .memory import MemoryStore
-from .tools import chat_with_tools, set_tool_config
+from .plugins import PluginToolCollisionError, load_plugins
+from .tools import (
+    TOOL_PLUGIN,
+    TOOLS,
+    chat_with_tools,
+    register_plugins,
+    set_tool_config,
+)
 from .webui import create_app
 
 
@@ -52,6 +59,36 @@ def _require_claude_backend(
     )
 
 
+def _load_plugins(plugin_config: str | None) -> str | None:
+    """Load installed plugins and merge their tools into the tool registry.
+
+    Args:
+        plugin_config: Path to the plugin settings JSON file, or None.
+
+    Returns:
+        Combined system prompt text contributed by plugins, or None.
+    """
+    plugins = load_plugins(Path(plugin_config) if plugin_config else None)
+    try:
+        prompt = register_plugins(plugins)
+    except PluginToolCollisionError as e:
+        click.echo(f"Error: {e}", err=True)
+        raise click.Abort from e
+    for plugin in plugins:
+        click.echo(
+            f"Plugin {plugin.name!r} loaded: {', '.join(plugin.tool_names)}", err=True
+        )
+    return prompt
+
+
+plugin_config_option = click.option(
+    "--plugin-config",
+    default=None,
+    envvar="LLMBOT_PLUGIN_CONFIG",
+    help="JSON file of per-plugin settings keyed by plugin name (also reads LLMBOT_PLUGIN_CONFIG)",
+)
+
+
 @click.group()
 def main() -> None:
     """LLM Gateway for Discord - Connect Discord users to LLMs via Ollama or Claude."""
@@ -85,6 +122,7 @@ def main() -> None:
     default=2048,
     help="Context window size (for --backend ollama)",
 )
+@plugin_config_option
 @click.argument("query")
 def query(  # noqa: PLR0913
     host: str,
@@ -95,11 +133,12 @@ def query(  # noqa: PLR0913
     backend: str,
     api_key: str | None,
     context_length: int,
+    plugin_config: str | None,
     query: str,
 ) -> None:
     """Send a query to an LLM backend and print the response."""
     llm_backend = _require_claude_backend(backend, api_key, model, host, context_length)
-    system = ""
+    system = "" if no_tools else _load_plugins(plugin_config) or ""
     messages = [{"role": "user", "content": query}]
     try:
         if no_tools:
@@ -208,6 +247,7 @@ def query(  # noqa: PLR0913
     envvar="WEBUI_URL",
     help="Override base URL for web UI links in Discord messages (also reads WEBUI_URL)",
 )
+@plugin_config_option
 def discord(  # noqa: C901, PLR0912, PLR0913, PLR0915
     host: str,
     model: str | None,
@@ -227,6 +267,7 @@ def discord(  # noqa: C901, PLR0912, PLR0913, PLR0915
     webui_host: str,
     webui_port: int,
     webui_url: str | None,
+    plugin_config: str | None,
 ) -> None:
     """Start the Discord bot."""
     discord_token = os.getenv("DISCORD_BOT_TOKEN")
@@ -265,6 +306,14 @@ def discord(  # noqa: C901, PLR0912, PLR0913, PLR0915
             f"{additional_system_message}\n\n{gcal_context}"
             if additional_system_message
             else gcal_context
+        )
+
+    plugin_prompt = None if no_tools else _load_plugins(plugin_config)
+    if plugin_prompt:
+        additional_system_message = (
+            f"{additional_system_message}\n\n{plugin_prompt}"
+            if additional_system_message
+            else plugin_prompt
         )
 
     memory_store = None
@@ -322,6 +371,26 @@ def discord(  # noqa: C901, PLR0912, PLR0913, PLR0915
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         raise click.Abort from e
+
+
+@main.command()
+@plugin_config_option
+def plugins(plugin_config: str | None) -> None:
+    """List installed plugins and the tools they provide."""
+    prompt = _load_plugins(plugin_config)
+    plugin_tools: dict[str, list[str]] = {}
+    for tool in TOOLS:
+        name = tool["function"]["name"]
+        if name in TOOL_PLUGIN:
+            plugin_tools.setdefault(TOOL_PLUGIN[name], []).append(name)
+    if not plugin_tools:
+        click.echo("No plugins loaded.")
+    for plugin_name, names in sorted(plugin_tools.items()):
+        click.echo(f"{plugin_name}:")
+        for name in names:
+            click.echo(f"  {name}")
+    if prompt:
+        click.echo(f"\nSystem prompt additions:\n{prompt}")
 
 
 @main.command("gcal-auth")

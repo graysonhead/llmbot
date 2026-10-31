@@ -17,6 +17,7 @@ sys.modules["requests"] = Mock()
 sys.modules["caldav"] = Mock()
 sys.modules["icalendar"] = Mock()
 
+import llmbot.tools
 from llmbot.tools import (
     add_numbers,
     count_letters,
@@ -309,6 +310,11 @@ class TestDivideNumbers:
 
 class TestGetTaf:
     """Test cases for the get_taf function."""
+
+    @pytest.fixture(autouse=True)
+    def _mock_requests(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Point llmbot.tools at the requests mock regardless of import order."""
+        monkeypatch.setattr(llmbot.tools, "requests", sys.modules["requests"])
 
     def test_get_taf_success(self):
         """Test successful TAF fetch returns formatted output."""
