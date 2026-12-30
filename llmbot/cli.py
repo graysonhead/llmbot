@@ -20,7 +20,8 @@ from .hooks import (
     register_events,
     token_env_var,
 )
-from .mcp import start_mcp_server  # type: ignore[import-untyped]
+from .mcp import build_server, run_stdio
+from .mcp_tools import select_tools
 from .memory import MemoryStore
 from .plugins import PluginToolCollisionError, load_plugins
 from .tools import (
@@ -508,11 +509,15 @@ def gcal_auth(client_id: str | None, client_secret: str | None) -> None:
 
 
 @main.command()
-def mcp() -> None:
+@plugin_config_option
+def mcp(plugin_config: str | None) -> None:
     """Start the MCP server for tool integration."""
-    click.echo("Starting MCP server...")
+    instructions = _load_plugins(plugin_config)
+    exposed = select_tools(None, allow_destructive=False, env=os.environ)
+    server = build_server(exposed, instructions)
+    click.echo("Starting MCP server...", err=True)
     try:
-        asyncio.run(start_mcp_server())
+        asyncio.run(run_stdio(server))
     except KeyboardInterrupt:
         click.echo("\nMCP server stopped by user")
     except Exception as e:

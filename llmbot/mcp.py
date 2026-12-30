@@ -1,110 +1,182 @@
 # Copyright (C) 2024 Grayson Head <grayson@graysonhead.net>
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""MCP server implementation for llmbot."""
+"""MCP server exposing llmbot's tools over stdio or streamable HTTP.
 
-import asyncio
+The HTTP transport is meant to sit behind a TLS reverse proxy and is guarded
+by one static bearer token, checked by :class:`BearerAuth` around the whole
+app. No OAuth metadata is served or advertised.
+"""
+
+import hmac
+import logging
 from typing import Any
 
-from mcp.server import Server  # type: ignore[import-not-found]
-from mcp.server.models import InitializationOptions  # type: ignore[import-not-found]
-from mcp.server.stdio import stdio_server  # type: ignore[import-not-found]
-from mcp.types import Tool  # type: ignore[import-not-found]
+import anyio.to_thread
+import mcp_types as types
+import uvicorn
+from mcp.server import Server
+from mcp.server.context import ServerRequestContext
+from mcp.server.stdio import stdio_server
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from . import __version__
+from .mcp_tools import to_mcp_tool
+from .tools import invoke_tool
+
+logger = logging.getLogger(__name__)
+
+SERVER_NAME = "llmbot"
+MIN_TOKEN_BYTES = 32
 
 
-async def add_numbers(a: float, b: float) -> float:
-    """Add two numbers together.
+def build_server(
+    exposed: list[dict[str, Any]], instructions: str | None = None
+) -> Server[Any]:
+    """Build an MCP server for the given tool definitions.
 
     Args:
-        a: First number to add
-        b: Second number to add
+        exposed: Tool definitions (Ollama/OpenAI format) to list and allow.
+            Calls to any other tool are refused, even ones in the registry.
+        instructions: Text sent to clients at initialization, e.g. plugin
+            system prompts.
 
     Returns:
-        The sum of a and b
+        The server, ready for :func:`run_stdio` or :func:`build_http_app`.
     """
-    return a + b
+    mcp_tools = [to_mcp_tool(t) for t in exposed]
+    schemas = {t.name: t.input_schema for t in mcp_tools}
 
+    async def on_list_tools(
+        _ctx: ServerRequestContext[Any], _params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=mcp_tools)
 
-def create_mcp_server() -> Server:
-    """Create and configure the MCP server with tools."""
-    server = Server("llmbot-mcp")
+    async def on_call_tool(
+        _ctx: ServerRequestContext[Any], params: types.CallToolRequestParams
+    ) -> types.CallToolResult:
+        name = params.name
+        if name not in schemas:
+            logger.warning("Refused MCP call to unexposed tool %r", name)
+            return _error("Unknown tool")
+        args = dict(params.arguments or {})
+        try:
+            result = await anyio.to_thread.run_sync(invoke_tool, name, args)
+        except Exception as e:
+            logger.exception("MCP tool %s failed", name)
+            return _error(f"{type(e).__name__}: {e}")
+        return types.CallToolResult(content=[types.TextContent(text=result)])
 
-    @server.list_tools()
-    async def handle_list_tools() -> list[Tool]:
-        """List available tools."""
-        return [
-            Tool(
-                name="add_numbers",
-                description="Add two numbers together",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "a": {
-                            "type": "number",
-                            "description": "First number to add",
-                        },
-                        "b": {
-                            "type": "number",
-                            "description": "Second number to add",
-                        },
-                    },
-                    "required": ["a", "b"],
-                },
-            )
-        ]
-
-    @server.call_tool()
-    async def handle_call_tool(
-        name: str,
-        arguments: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Handle tool calls."""
-        if name == "add_numbers":
-            a = arguments.get("a")
-            b = arguments.get("b")
-            if a is None or b is None:
-                msg = "Both 'a' and 'b' parameters are required"
-                raise ValueError(msg)
-
-            result = await add_numbers(float(a), float(b))
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": f"The sum of {a} and {b} is {result}",
-                    }
-                ]
-            }
-        msg = f"Unknown tool: {name}"
-        raise ValueError(msg)
-
-    return server
-
-
-async def start_mcp_server() -> None:
-    """Start the MCP server with stdio transport."""
-    server = create_mcp_server()
-
-    options = InitializationOptions(
-        server_name="llmbot-mcp",
-        server_version="1.0.0",
-        capabilities=server.get_capabilities(  # type: ignore[misc]
-            notification_options=None,  # type: ignore[arg-type]
-            experimental_capabilities=None,  # type: ignore[arg-type]
-        ),
+    return Server(
+        SERVER_NAME,
+        version=__version__,
+        instructions=instructions,
+        get_tool_input_schema=schemas.get,
+        on_list_tools=on_list_tools,
+        on_call_tool=on_call_tool,
     )
 
+
+def _error(text: str) -> types.CallToolResult:
+    return types.CallToolResult(content=[types.TextContent(text=text)], is_error=True)
+
+
+async def run_stdio(server: Server[Any]) -> None:
+    """Serve ``server`` over stdin/stdout until the client disconnects."""
     async with stdio_server() as (read_stream, write_stream):
         await server.run(
-            read_stream,
-            write_stream,
-            options,
+            read_stream, write_stream, server.create_initialization_options()
         )
 
 
-def main() -> None:
-    """Start the standalone MCP server."""
-    asyncio.run(start_mcp_server())
+class BearerAuth:
+    """ASGI middleware that rejects HTTP requests without the bearer token."""
+
+    def __init__(self, app: ASGIApp, token: bytes) -> None:
+        """Wrap ``app``; requests must send ``Authorization: Bearer <token>``."""
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Check the token on HTTP requests; pass other scopes through."""
+        if scope["type"] == "http":
+            header = dict(scope["headers"]).get(b"authorization", b"")
+            scheme, _, presented = header.partition(b" ")
+            if scheme.lower() != b"bearer" or not hmac.compare_digest(
+                presented, self.token
+            ):
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"www-authenticate", b"Bearer"),
+                        ],
+                    }
+                )
+                await send(
+                    {"type": "http.response.body", "body": b'{"error":"unauthorized"}'}
+                )
+                return
+        await self.app(scope, receive, send)
 
 
-if __name__ == "__main__":
-    main()
+def read_token(path: str) -> bytes:
+    """Read the bearer token from a file.
+
+    Args:
+        path: File holding the token. Trailing whitespace is stripped.
+
+    Returns:
+        The token bytes.
+
+    Raises:
+        ValueError: If the token is shorter than ``MIN_TOKEN_BYTES``.
+    """
+    with open(path, "rb") as f:  # noqa: PTH123
+        token = f.read().strip()
+    if len(token) < MIN_TOKEN_BYTES:
+        msg = f"token in {path} is shorter than {MIN_TOKEN_BYTES} bytes"
+        raise ValueError(msg)
+    return token
+
+
+def build_http_app(
+    server: Server[Any], token: bytes, allowed_hosts: list[str], path: str = "/mcp"
+) -> ASGIApp:
+    """Build the streamable HTTP app, with every path behind the bearer token.
+
+    Args:
+        server: Server from :func:`build_server`.
+        token: Bearer token clients must present.
+        allowed_hosts: Accepted ``Host`` header values (others get 421).
+        path: Endpoint path.
+
+    Returns:
+        An ASGI app to serve with uvicorn.
+    """
+    app = server.streamable_http_app(
+        streamable_http_path=path,
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=[],
+        ),
+    )
+    return BearerAuth(app, token)
+
+
+async def run_http(app: ASGIApp, host: str, port: int) -> None:
+    """Serve ``app`` with uvicorn until interrupted."""
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        proxy_headers=True,
+        forwarded_allow_ips="127.0.0.1",
+        log_level="info",
+    )
+    await uvicorn.Server(config).serve()
