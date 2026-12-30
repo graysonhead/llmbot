@@ -13,7 +13,7 @@ An LLM Gateway for Discord that connects Discord users to Large Language Models 
 
 - **Multiple backends** - Connect to a local Ollama instance or the Anthropic Claude API
 - **Tool use** - Built-in tools for arithmetic, time, web search (via SearXNG), METAR weather data, letter counting, calendars (CalDAV/Google Calendar), and on-call status
-- **Plugins** - Other packages can supply extra tools (see [Plugins](#plugins))
+- **Plugins** - Other packages can supply extra tools, and events that external apps push to trigger loops (see [Plugins](#plugins))
 - **Multi-channel support** - Responds when mentioned in servers/groups or to any message in DMs
 - **Model selection** - Users can specify models per-message with `!model=<model_name>` syntax
 - **User awareness** - Formats messages with usernames so the LLM can distinguish between users
@@ -110,6 +110,7 @@ def register(settings: dict) -> dict:
         "tools": [...],            # OpenAI/Ollama-style function definitions
         "functions": {...},        # tool name -> synchronous callable
         "system_prompt": "...",    # optional, appended to the system message
+        "events": {...},           # optional, see "Events" below
     }
 ```
 
@@ -161,6 +162,8 @@ Options for each `services.llmbot.plugins.<name>` entry:
 
 **Secrets:** `settings` is written to a world-readable JSON file in `/nix/store`, so never put tokens there. Put them in the plugin's `environmentFile` (for example an agenix or sops secret) and have the plugin read them from environment variables.
 
+If the plugin declares [events](#events), put its hook token (`LLMBOT_HOOK_TOKEN_<PLUGIN>`) in the same file. The hooks endpoint is configured with `services.llmbot.hooks.{enable,host,port}`, and the default is `127.0.0.1:8090`.
+
 **Checking that it loaded:** after `nixos-rebuild switch`, look at the service log:
 
 ```sh
@@ -192,6 +195,43 @@ outputs = { self, nixpkgs, ... }: {
 The plugin is exported as a function, not a built package, because it has to run in the same interpreter as llmbot. If your flake built it against its own nixpkgs, the Python version could differ from llmbot's and the plugin would fail to import. A function taking `ps` gets built against whatever Python llmbot uses, so you also don't need any `inputs.*.follows`.
 
 For a working example, see `llmbot-plugin/` and `nix/tests/llmbot-plugin.nix` in the parental-controls repo. Its NixOS test loads the plugin through llmbot's real loader. `nix/tests/plugin-loading.nix` in this repo shows the minimal version.
+
+### Events
+
+A plugin can declare events. An event is something that happens in the plugin's app (a child finished their chores, a build failed, and so on). The app pushes it to llmbot over HTTP, and llmbot runs every loop bound to that event:
+
+```python
+"events": {
+    "chores_completed": {
+        "description": "A child finished every chore for today.",  # required, shown to the LLM
+        "payload": {                                               # optional JSON Schema, default: any object
+            "type": "object",
+            "properties": {"child_name": {"type": "string"}},
+            "required": ["child_name"],
+        },
+        "default_prompt": "Tell the parent and offer extra time.",  # optional suggestion
+    },
+},
+```
+
+The app fires the event with a bearer token:
+
+```sh
+curl -X POST http://127.0.0.1:8090/hooks/parental-controls/chores_completed \
+  -H "Authorization: Bearer $LLMBOT_HOOK_TOKEN_PARENTAL_CONTROLS" \
+  -H "Idempotency-Key: alice-2026-11-05" \
+  -d '{"child_name": "Alice"}'
+# 202 {"run_ids": ["3f9c1a2b7d0e"]}
+```
+
+- **Endpoint.** It runs on its own listener (`--hooks-host` / `--hooks-port`, default `127.0.0.1:8090`), separate from the web UI, which has no authentication. It only starts when a loaded plugin declares an event.
+- **Tokens.** Each plugin has its own token, read from `LLMBOT_HOOK_TOKEN_<PLUGIN>`: the plugin name upper-cased, with `-` replaced by `_`. Put it in the plugin's `environmentFile`. A token only works for its own plugin's events. A plugin without a token rejects every request.
+- **Responses.** `401` means a bad token. `404` means the event isn't declared. `422` means the payload doesn't match the schema. Otherwise llmbot returns `202` with one run id per loop it started, or `[]` if no enabled loop is bound to the event.
+- **Delivery.** Runs happen in the background after the 202, one at a time per loop. Nothing is persisted. If llmbot is unreachable, the caller should retry. If a run fails after the 202, llmbot posts a notice with the run id to the loop's channel. A repeated `Idempotency-Key` within 10 minutes is not run again. llmbot returns the original run ids with `"duplicate": true`.
+
+To bind a loop to an event, ask the bot (it has `loop_list_events` and `loop_create`), or use the web UI's loop form. A loop has either a frequency or an event, not both. The event payload is given to the LLM as data, inside a fenced-off block labelled as data. Each loop also has a tool allowlist: tool names, `plugin:<name>` groups, or `*`. Event loops default to the emitting plugin's own tools. Scheduled loops default to `*`.
+
+What a loop posts is added to the channel's history, along with a short note about the event that triggered it. If the loop asks a question ("Alice finished her chores. Want me to give her an hour?"), a plain reply in the channel has the context it needs.
 
 ## Usage
 
@@ -274,6 +314,9 @@ Same backend/model flags as `query`, plus:
 | `--system-message-file` | — | Path to file with extra system prompt content |
 | `--no-tools` | off | Disable tool calling (also skips loading plugins) |
 | `--plugin-config` | `$LLMBOT_PLUGIN_CONFIG` | JSON file of per-plugin settings |
+| `--no-hooks` | off | Don't serve the hooks endpoint for plugin events |
+| `--hooks-host` | `127.0.0.1` | Hooks endpoint bind host (`$LLMBOT_HOOKS_HOST`) |
+| `--hooks-port` | `8090` | Hooks endpoint bind port (`$LLMBOT_HOOKS_PORT`) |
 
 ## Develop
 

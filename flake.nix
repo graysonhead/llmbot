@@ -86,6 +86,7 @@
             discordpy
             fastapi
             icalendar
+            jsonschema
             mcp
             ollama
             python-multipart

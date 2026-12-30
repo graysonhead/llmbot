@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS loops (
     target         TEXT     NOT NULL DEFAULT '',
     model          TEXT     NOT NULL DEFAULT '',
     timezone       TEXT     NOT NULL DEFAULT 'UTC',
+    event          TEXT     NOT NULL DEFAULT '',
+    tools          TEXT     NOT NULL DEFAULT '*',
     enabled        INTEGER  NOT NULL DEFAULT 1,
     created_at     DATETIME NOT NULL DEFAULT (datetime('now')),
     last_run       DATETIME,
@@ -72,6 +74,17 @@ CREATE TABLE IF NOT EXISTS tool_call_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_tool_call_logs_channel ON tool_call_logs(channel_id);
 """
+
+# Column order must match _row_to_loop.
+_LOOP_COLUMNS = (
+    "id, name, frequency, prompt, output_channel, target, model, timezone, "
+    "event, tools, enabled, created_at, last_run, next_run"
+)
+
+
+def _utc_str(dt: datetime | None) -> str:
+    """Format a datetime for the loops table; None (event loops) becomes ''."""
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S") if dt else ""
 
 
 def parse_consolidation_response(text: str) -> dict[str, Any]:
@@ -138,6 +151,15 @@ class MemoryStore:
             if "timezone" not in cols:
                 conn.execute(
                     "ALTER TABLE loops ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC'"
+                )
+            # Migration: event triggers and per-loop tool allowlists
+            if "event" not in cols:
+                conn.execute(
+                    "ALTER TABLE loops ADD COLUMN event TEXT NOT NULL DEFAULT ''"
+                )
+            if "tools" not in cols:
+                conn.execute(
+                    "ALTER TABLE loops ADD COLUMN tools TEXT NOT NULL DEFAULT '*'"
                 )
 
     # ------------------------------------------------------------------
@@ -402,33 +424,39 @@ class MemoryStore:
         frequency: str,
         prompt: str,
         output_channel: int,
-        next_run: datetime,
+        next_run: datetime | None,
         target: str = "",
         model: str = "",
         timezone: str = "UTC",
+        event: str = "",
+        tools: str = "*",
     ) -> int:
         """Insert a new loop and return its id.
 
         Args:
             name: Human-readable loop name.
-            frequency: Frequency string, e.g. ``"daily@08:00"``.
+            frequency: Frequency string, e.g. ``"daily@08:00"``; empty for
+                event-triggered loops.
             prompt: System prompt used when the loop fires.
             output_channel: Discord channel snowflake to post results to.
-            next_run: UTC datetime of the first scheduled execution.
+            next_run: UTC datetime of the first scheduled execution, or None
+                for event-triggered loops.
             target: Optional mention string prepended to the response.
             model: Optional model override (empty string = use bot default).
             timezone: IANA timezone name for scheduling (e.g. ``"America/Chicago"``).
+            event: ``"<plugin>.<event>"`` that triggers this loop, or empty for
+                a scheduled loop.
+            tools: Tool allowlist (see :func:`llmbot.tools.resolve_tool_allowlist`).
 
         Returns:
             The auto-assigned loop id.
         """
-        next_run_str = next_run.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
         with self._connect() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO loops(name, frequency, prompt, output_channel,
-                                  target, model, timezone, next_run)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                                  target, model, timezone, event, tools, next_run)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -438,7 +466,9 @@ class MemoryStore:
                     target,
                     model,
                     timezone,
-                    next_run_str,
+                    event,
+                    tools,
+                    _utc_str(next_run),
                 ),
             )
         return cursor.lastrowid or 0
@@ -454,8 +484,7 @@ class MemoryStore:
         """
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, name, frequency, prompt, output_channel, target, "
-                "model, timezone, enabled, created_at, last_run, next_run FROM loops WHERE id = ?",
+                f"SELECT {_LOOP_COLUMNS} FROM loops WHERE id = ?",  # noqa: S608
                 (loop_id,),
             ).fetchone()
         return _row_to_loop(row) if row else None
@@ -464,8 +493,7 @@ class MemoryStore:
         """Return all loop rows as a list of dicts ordered by id."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, name, frequency, prompt, output_channel, target, "
-                "model, timezone, enabled, created_at, last_run, next_run FROM loops ORDER BY id",
+                f"SELECT {_LOOP_COLUMNS} FROM loops ORDER BY id",  # noqa: S608
             ).fetchall()
         return [_row_to_loop(r) for r in rows]
 
@@ -504,7 +532,7 @@ class MemoryStore:
         return cursor.rowcount > 0
 
     def get_due_loops(self, now: datetime) -> list[dict[str, Any]]:
-        """Return enabled loops whose next_run is at or before now.
+        """Return enabled scheduled loops whose next_run is at or before now.
 
         Args:
             now: Current UTC datetime used for comparison.
@@ -512,13 +540,28 @@ class MemoryStore:
         Returns:
             List of loop dicts that are ready to fire.
         """
-        now_str = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, name, frequency, prompt, output_channel, target, "
-                "model, timezone, enabled, created_at, last_run, next_run FROM loops "
-                "WHERE enabled = 1 AND next_run <= ?",
-                (now_str,),
+                f"SELECT {_LOOP_COLUMNS} FROM loops "  # noqa: S608
+                "WHERE enabled = 1 AND event = '' AND next_run <= ?",
+                (_utc_str(now),),
+            ).fetchall()
+        return [_row_to_loop(r) for r in rows]
+
+    def get_event_loops(self, event: str) -> list[dict[str, Any]]:
+        """Return enabled loops triggered by an event.
+
+        Args:
+            event: Qualified event name, ``"<plugin>.<event>"``.
+
+        Returns:
+            List of loop dicts bound to the event, ordered by id.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {_LOOP_COLUMNS} FROM loops "  # noqa: S608
+                "WHERE enabled = 1 AND event = ? ORDER BY id",
+                (event,),
             ).fetchall()
         return [_row_to_loop(r) for r in rows]
 
@@ -646,21 +689,20 @@ class MemoryStore:
         ]
 
     def update_loop_run(
-        self, loop_id: int, last_run: datetime, next_run: datetime
+        self, loop_id: int, last_run: datetime, next_run: datetime | None
     ) -> None:
         """Persist last_run and next_run timestamps after a loop executes.
 
         Args:
             loop_id: The loop's primary key.
             last_run: UTC datetime of the execution that just completed.
-            next_run: UTC datetime of the next scheduled execution.
+            next_run: UTC datetime of the next scheduled execution, or None
+                for event-triggered loops.
         """
-        last_run_str = last_run.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
-        next_run_str = next_run.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
         with self._connect() as conn:
             conn.execute(
                 "UPDATE loops SET last_run = ?, next_run = ? WHERE id = ?",
-                (last_run_str, next_run_str, loop_id),
+                (_utc_str(last_run), _utc_str(next_run), loop_id),
             )
 
 
@@ -682,8 +724,10 @@ def _row_to_loop(row: tuple[Any, ...]) -> dict[str, Any]:
         "target": row[5],
         "model": row[6],
         "timezone": row[7],
-        "enabled": bool(row[8]),
-        "created_at": row[9],
-        "last_run": row[10],
-        "next_run": row[11],
+        "event": row[8],
+        "tools": row[9],
+        "enabled": bool(row[10]),
+        "created_at": row[11],
+        "last_run": row[12],
+        "next_run": row[13],
     }

@@ -17,12 +17,39 @@
   <div class="mb-3">
     <label for="frequency" class="form-label">Frequency</label>
     <input type="text" class="form-control" id="frequency" name="frequency"
-           value="{{ loop.frequency if loop else '' }}" required
+           value="{{ loop.frequency if loop else '' }}"
            placeholder="e.g. every:15m, daily@08:00, weekdays@09:00, weekly:monday@08:00">
     <div class="form-text">
       Formats: <code>every:15m</code> / <code>every:2h</code> / <code>every:1d</code> /
       <code>daily@HH:MM</code> / <code>weekdays@HH:MM</code> / <code>weekly:monday@HH:MM</code>
-      (all times UTC)
+      (all times UTC). Leave blank for an event loop.
+    </div>
+  </div>
+
+  <div class="mb-3">
+    <label for="event" class="form-label">Or trigger on event</label>
+    <select class="form-select" id="event" name="event">
+      <option value="">(none — run on the frequency above)</option>
+      {% for ev in events %}
+      <option value="{{ ev.qualified_name }}"
+              {% if loop and loop.event == ev.qualified_name %}selected{% endif %}>
+        {{ ev.qualified_name }} — {{ ev.description }}
+      </option>
+      {% endfor %}
+      {% if loop and loop.event and loop.event not in events|map(attribute="qualified_name") %}
+      <option value="{{ loop.event }}" selected>{{ loop.event }} (plugin not loaded)</option>
+      {% endif %}
+    </select>
+    <div class="form-text">Set either a frequency or an event, not both.</div>
+  </div>
+
+  <div class="mb-3">
+    <label for="tools" class="form-label">Tools</label>
+    <input type="text" class="form-control" id="tools" name="tools"
+           value="{{ loop.tools if loop else '' }}"
+           placeholder="Blank = * for scheduled loops, plugin:&lt;emitter&gt; for event loops">
+    <div class="form-text">
+      Comma-separated tool names, <code>plugin:&lt;name&gt;</code> groups, or <code>*</code> for all.
     </div>
   </div>
 

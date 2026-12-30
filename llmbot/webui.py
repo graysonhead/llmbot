@@ -10,6 +10,7 @@ import logging
 from datetime import UTC, datetime
 from importlib.resources import files
 from typing import TYPE_CHECKING, Annotated, Any
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, FastAPI, Form, Request  # type: ignore[import-not-found]
 from fastapi.responses import (  # type: ignore[import-not-found]
@@ -19,7 +20,13 @@ from fastapi.responses import (  # type: ignore[import-not-found]
 from fastapi.staticfiles import StaticFiles  # type: ignore[import-not-found]
 from fastapi.templating import Jinja2Templates  # type: ignore[import-not-found]
 
-from .loop_tools import compute_next_run, is_valid_frequency
+from .hooks import EVENTS
+from .loop_tools import (
+    compute_next_run,
+    default_tool_allowlist,
+    loop_trigger_error,
+    tool_allowlist_error,
+)
 from .memory import parse_consolidation_response
 
 if TYPE_CHECKING:
@@ -141,7 +148,7 @@ def _memory_router(
 # ------------------------------------------------------------------
 
 
-def _loop_router(  # noqa: C901
+def _loop_router(  # noqa: C901, PLR0915
     memory_store: MemoryStore,
     templates: Jinja2Templates,
 ) -> APIRouter:
@@ -156,42 +163,65 @@ def _loop_router(  # noqa: C901
             request, "loops.html", {"loops": loops, "msg": msg}
         )
 
+    def _form_error(base: str, msg: str) -> RedirectResponse:
+        return RedirectResponse(
+            f"{base}?{urlencode({'error': msg.removeprefix('Error: ')})}",
+            status_code=303,
+        )
+
+    def _validate(
+        frequency: str, event: str, tools: str, output_channel: str
+    ) -> tuple[str | None, int]:
+        error = loop_trigger_error(frequency, event) or (
+            tool_allowlist_error(tools) if tools else None
+        )
+        if error:
+            return error, 0
+        try:
+            return None, int(output_channel.strip())
+        except ValueError:
+            return "Output channel must be a number", 0
+
+    def _form_context(loop: dict[str, Any] | None, error: str) -> dict[str, Any]:
+        return {
+            "loop": loop,
+            "error": error,
+            "events": sorted(EVENTS.values(), key=lambda e: e.qualified_name),
+        }
+
     @router.get("/new", response_class=HTMLResponse)
     async def loop_new_form(request: Request, error: str = "") -> HTMLResponse:
         """Render the create-loop form."""
         return templates.TemplateResponse(
-            request, "loop_form.html", {"loop": None, "error": error}
+            request, "loop_form.html", _form_context(None, error)
         )
 
     @router.post("/new")
     async def loop_create(  # noqa: PLR0913
         name: Annotated[str, Form()],
-        frequency: Annotated[str, Form()],
         prompt: Annotated[str, Form()],
         output_channel: Annotated[str, Form()],
+        frequency: Annotated[str, Form()] = "",
+        event: Annotated[str, Form()] = "",
+        tools: Annotated[str, Form()] = "",
         target: Annotated[str, Form()] = "",
         model: Annotated[str, Form()] = "",
     ) -> RedirectResponse:
         """Handle loop creation form submission."""
-        freq = frequency.strip()
-        if not is_valid_frequency(freq):
-            return RedirectResponse(
-                f"/loops/new?error=Invalid+frequency+format:+{freq}", status_code=303
-            )
-        try:
-            channel_id = int(output_channel.strip())
-        except ValueError:
-            return RedirectResponse(
-                "/loops/new?error=Output+channel+must+be+a+number", status_code=303
-            )
+        freq, event, tools = frequency.strip(), event.strip(), tools.strip()
+        error, channel_id = _validate(freq, event, tools, output_channel)
+        if error:
+            return _form_error("/loops/new", error)
         memory_store.create_loop(
             name=name.strip(),
             frequency=freq,
             prompt=prompt.strip(),
             output_channel=channel_id,
-            next_run=compute_next_run(freq),
+            next_run=None if event else compute_next_run(freq),
             target=target.strip(),
             model=model.strip(),
+            event=event,
+            tools=tools or default_tool_allowlist(event),
         )
         return RedirectResponse("/loops", status_code=303)
 
@@ -204,35 +234,30 @@ def _loop_router(  # noqa: C901
         if loop is None:
             return HTMLResponse("Loop not found", status_code=404)
         return templates.TemplateResponse(
-            request, "loop_form.html", {"loop": loop, "error": error}
+            request, "loop_form.html", _form_context(loop, error)
         )
 
     @router.post("/{loop_id}/edit")
     async def loop_update(  # noqa: PLR0913
         loop_id: int,
         name: Annotated[str, Form()],
-        frequency: Annotated[str, Form()],
         prompt: Annotated[str, Form()],
         output_channel: Annotated[str, Form()],
+        frequency: Annotated[str, Form()] = "",
+        event: Annotated[str, Form()] = "",
+        tools: Annotated[str, Form()] = "",
         target: Annotated[str, Form()] = "",
         model: Annotated[str, Form()] = "",
     ) -> RedirectResponse:
         """Handle loop edit form submission."""
-        freq = frequency.strip()
-        if not is_valid_frequency(freq):
-            return RedirectResponse(
-                f"/loops/{loop_id}/edit?error=Invalid+frequency+format:+{freq}",
-                status_code=303,
-            )
-        try:
-            channel_id = int(output_channel.strip())
-        except ValueError:
-            return RedirectResponse(
-                f"/loops/{loop_id}/edit?error=Output+channel+must+be+a+number",
-                status_code=303,
-            )
+        freq, event, tools = frequency.strip(), event.strip(), tools.strip()
+        error, channel_id = _validate(freq, event, tools, output_channel)
+        if error:
+            return _form_error(f"/loops/{loop_id}/edit", error)
         next_run_str = (
-            compute_next_run(freq).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+            ""
+            if event
+            else compute_next_run(freq).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
         )
         memory_store.update_loop(
             loop_id,
@@ -242,6 +267,8 @@ def _loop_router(  # noqa: C901
             output_channel=channel_id,
             target=target.strip(),
             model=model.strip(),
+            event=event,
+            tools=tools or default_tool_allowlist(event),
             next_run=next_run_str,
         )
         return RedirectResponse("/loops", status_code=303)
@@ -270,6 +297,11 @@ def _loop_router(  # noqa: C901
         loop = memory_store.get_loop(loop_id)
         if loop is None:
             return RedirectResponse("/loops?msg=Loop+not+found", status_code=303)
+        if loop["event"]:
+            msg = f"Loop runs when {loop['event']} fires"
+            return RedirectResponse(
+                f"/loops?{urlencode({'msg': msg})}", status_code=303
+            )
         now_str = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
         memory_store.update_loop(loop_id, next_run=now_str)
         name = loop["name"]
@@ -282,6 +314,8 @@ def _loop_router(  # noqa: C901
     async def loops_clear_scheduled() -> RedirectResponse:
         """Reset all loops' next_run to their proper future schedule."""
         for loop in memory_store.list_loops():
+            if loop["event"]:
+                continue
             next_run = compute_next_run(loop["frequency"])
             memory_store.update_loop(
                 loop["id"],

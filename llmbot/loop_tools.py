@@ -13,6 +13,14 @@ Frequency format (all times are UTC):
 
 Day names for ``weekly:`` are case-insensitive:
 monday, tuesday, wednesday, thursday, friday, saturday, sunday.
+
+Instead of a frequency, a loop can have an *event* (``"<plugin>.<event>"``,
+see :mod:`llmbot.hooks`). Event loops have no frequency or next_run and run
+whenever an external app fires the event.
+
+Each loop also has a tool allowlist: comma-separated tool names,
+``plugin:<name>`` groups, or ``*`` for all tools. Scheduled loops default to
+``*``; event loops default to the emitting plugin's own tools.
 """
 
 import asyncio
@@ -25,10 +33,16 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+from .hooks import EVENTS
+
 if TYPE_CHECKING:
     from .memory import MemoryStore
 
 _PROMPT_PREVIEW_LEN = 80
+_FREQUENCY_ERROR = (
+    "Error: '{}' is not a recognised frequency. "
+    "Examples: 'every:15m', 'daily@08:00', 'weekdays@09:00', 'weekly:monday@08:00'."
+)
 _WEEKEND_START = 5  # Saturday weekday number; Sunday is 6
 
 logger = logging.getLogger(__name__)
@@ -175,6 +189,53 @@ def compute_next_run(
     raise ValueError(msg)
 
 
+def loop_trigger_error(frequency: str, event: str) -> str | None:
+    """Return why a loop's trigger is invalid, or None if it's fine.
+
+    Args:
+        frequency: Frequency string for a scheduled loop, or empty.
+        event: Qualified event name for an event loop, or empty.
+
+    Returns:
+        An error message for the user, or None.
+    """
+    if frequency and event:
+        return "Error: give a loop either a frequency or an event, not both."
+    if event:
+        if event not in EVENTS:
+            available = ", ".join(sorted(EVENTS)) or "(none; no plugin declares events)"
+            return f"Error: unknown event '{event}'. Available events: {available}."
+        return None
+    if not is_valid_frequency(frequency):
+        return _FREQUENCY_ERROR.format(frequency)
+    return None
+
+
+def tool_allowlist_error(spec: str) -> str | None:
+    """Return why a tool allowlist is invalid, or None if every entry is known."""
+    from . import tools  # noqa: PLC0415 (tools imports this module)
+
+    unknown = tools.unknown_tool_allowlist_entries(spec)
+    if unknown:
+        return (
+            f"Error: unknown tools or plugins in allowlist: {', '.join(unknown)}. "
+            "Use tool names, 'plugin:<name>', or '*'."
+        )
+    return None
+
+
+def default_tool_allowlist(event: str) -> str:
+    """Return the allowlist a new loop gets when none is given.
+
+    Args:
+        event: The loop's event, or empty for a scheduled loop.
+
+    Returns:
+        ``"plugin:<emitter>"`` for an event loop, ``"*"`` otherwise.
+    """
+    return f"plugin:{EVENTS[event].plugin}" if event else "*"
+
+
 # ── Discord info tools ───────────────────────────────────────────────────────
 
 
@@ -260,11 +321,16 @@ def loop_list() -> str:
         status = "enabled" if lp["enabled"] else "disabled"
         model_info = f", model={lp['model']}" if lp["model"] else ""
         target_info = f", target={lp['target']}" if lp["target"] else ""
+        trigger = (
+            f"  event: {lp['event']}\n"
+            if lp["event"]
+            else f"  frequency: {lp['frequency']}\n  next_run: {lp['next_run']}\n"
+        )
         lines.append(
             f"[{lp['id']}] {lp['name']} ({status})\n"
-            f"  frequency: {lp['frequency']}\n"
+            f"{trigger}"
             f"  channel: {lp['output_channel']}{target_info}{model_info}\n"
-            f"  next_run: {lp['next_run']}\n"
+            f"  tools: {lp['tools']}\n"
             f"  prompt: {lp['prompt'][:_PROMPT_PREVIEW_LEN]}"
             f"{'...' if len(lp['prompt']) > _PROMPT_PREVIEW_LEN else ''}"
         )
@@ -279,13 +345,16 @@ def loop_create(  # noqa: PLR0913
     target: str = "",
     model: str = "",
     timezone: str = "UTC",
+    event: str = "",
+    tools: str = "",
 ) -> str:
     """Create a new loop.
 
     Args:
         name: Human-readable loop name.
         frequency: Frequency string, e.g. ``"daily@08:00"``, ``"every:15m"``,
-                   ``"weekdays@09:00"``, ``"weekly:monday@08:00"``.
+                   ``"weekdays@09:00"``, ``"weekly:monday@08:00"``. Empty for
+                   an event loop.
         prompt: The system prompt that drives the loop's LLM call.
         output_channel: Discord channel ID (integer snowflake) to post results to.
         target: Optional mention prepended to the response, e.g. ``"@everyone"``
@@ -293,6 +362,9 @@ def loop_create(  # noqa: PLR0913
         model: Optional model override; empty string means use the bot's default.
         timezone: IANA timezone name for time-of-day scheduling, e.g.
                   ``"America/Chicago"``. Defaults to ``"UTC"``.
+        event: ``"<plugin>.<event>"`` that triggers the loop instead of a
+               schedule. Empty for a scheduled loop.
+        tools: Tool allowlist; empty means the default for the trigger type.
 
     Returns:
         Success message with the new loop id, or an error description.
@@ -300,13 +372,14 @@ def loop_create(  # noqa: PLR0913
     store: MemoryStore | None = _loop_tool_config.get("loop_store")
     if store is None:
         return "Error: Loop store not available."
-    if not is_valid_frequency(frequency):
-        return (
-            f"Error: '{frequency}' is not a recognised frequency. "
-            "Examples: 'every:15m', 'daily@08:00', 'weekdays@09:00', 'weekly:monday@08:00'."
-        )
+    error = loop_trigger_error(frequency, event) or (
+        tool_allowlist_error(tools) if tools else None
+    )
+    if error:
+        return error
+    tools = tools or default_tool_allowlist(event)
     try:
-        next_run = compute_next_run(frequency, timezone=timezone)
+        next_run = None if event else compute_next_run(frequency, timezone=timezone)
         loop_id = store.create_loop(
             name=name,
             frequency=frequency,
@@ -316,17 +389,21 @@ def loop_create(  # noqa: PLR0913
             target=target,
             model=model,
             timezone=timezone,
+            event=event,
+            tools=tools,
         )
     except Exception as exc:
         logger.exception("loop_create failed")
         return f"Error creating loop: {exc}"
-    return (
-        f"Loop '{name}' created with id={loop_id}. "
-        f"Next run: {next_run.strftime('%Y-%m-%d %H:%M UTC')}."
+    when = (
+        f"Runs when {event} fires"
+        if next_run is None
+        else f"Next run: {next_run.strftime('%Y-%m-%d %H:%M UTC')}"
     )
+    return f"Loop '{name}' created with id={loop_id}. {when}. Tools: {tools}."
 
 
-def loop_update(  # noqa: C901, PLR0912, PLR0913
+def loop_update(  # noqa: C901, PLR0911, PLR0912, PLR0913
     loop_id: int,
     name: str = "",
     frequency: str = "",
@@ -335,11 +412,15 @@ def loop_update(  # noqa: C901, PLR0912, PLR0913
     target: str = "",
     model: str = "",
     timezone: str = "",
+    event: str = "",
+    tools: str = "",
 ) -> str:
     """Update fields on an existing loop.
 
     Only non-empty / non-zero arguments are applied. If *frequency* or
-    *timezone* is updated, *next_run* is automatically recomputed.
+    *timezone* is updated, *next_run* is automatically recomputed. Setting
+    *event* turns the loop into an event loop; setting *frequency* turns it
+    back into a scheduled one.
 
     Args:
         loop_id: The id of the loop to update.
@@ -350,6 +431,8 @@ def loop_update(  # noqa: C901, PLR0912, PLR0913
         target: New mention string (pass empty string to keep current).
         model: New model override (pass empty string to keep current).
         timezone: New IANA timezone name (leave empty to keep current).
+        event: New triggering event (leave empty to keep current).
+        tools: New tool allowlist (leave empty to keep current).
 
     Returns:
         Success message or an error description.
@@ -357,6 +440,14 @@ def loop_update(  # noqa: C901, PLR0912, PLR0913
     store: MemoryStore | None = _loop_tool_config.get("loop_store")
     if store is None:
         return "Error: Loop store not available."
+    if frequency or event:
+        error = loop_trigger_error(frequency, event)
+        if error:
+            return error
+    if tools:
+        error = tool_allowlist_error(tools)
+        if error:
+            return error
     fields: dict[str, Any] = {}
     if name:
         fields["name"] = name
@@ -370,23 +461,23 @@ def loop_update(  # noqa: C901, PLR0912, PLR0913
         fields["model"] = model
     if timezone:
         fields["timezone"] = timezone
+    if tools:
+        fields["tools"] = tools
+    if event:
+        fields.update(event=event, frequency="", next_run="")
     if frequency:
-        if not is_valid_frequency(frequency):
-            return (
-                f"Error: '{frequency}' is not a recognised frequency. "
-                "Examples: 'every:15m', 'daily@08:00', 'weekdays@09:00', 'weekly:monday@08:00'."
-            )
-        fields["frequency"] = frequency
+        fields.update(frequency=frequency, event="")
     if frequency or timezone:
         # Recompute next_run with the resolved frequency and timezone
         lp = store.get_loop(loop_id)
         if lp is None:
             return f"Error: Loop id={loop_id} not found."
-        effective_freq = fields.get("frequency", lp["frequency"])
-        effective_tz = fields.get("timezone", lp["timezone"])
-        fields["next_run"] = compute_next_run(
-            effective_freq, timezone=effective_tz
-        ).strftime("%Y-%m-%dT%H:%M:%S")
+        if not fields.get("event", lp["event"]):
+            effective_freq = fields.get("frequency", lp["frequency"])
+            effective_tz = fields.get("timezone", lp["timezone"])
+            fields["next_run"] = compute_next_run(
+                effective_freq, timezone=effective_tz
+            ).strftime("%Y-%m-%dT%H:%M:%S")
     if not fields:
         return "No fields to update were provided."
     updated = store.update_loop(loop_id, **fields)
@@ -427,6 +518,9 @@ def loop_enable(loop_id: int) -> str:
     lp = store.get_loop(loop_id)
     if lp is None:
         return f"Error: Loop id={loop_id} not found."
+    if lp["event"]:
+        store.update_loop(loop_id, enabled=1)
+        return f"Loop id={loop_id} enabled. Runs when {lp['event']} fires."
     next_run = compute_next_run(lp["frequency"], timezone=lp["timezone"])
     store.update_loop(
         loop_id,
@@ -494,12 +588,35 @@ def loop_run(loop_id: int) -> str:
     lp = store.get_loop(loop_id)
     if lp is None:
         return f"Error: Loop id={loop_id} not found."
+    if lp["event"]:
+        return (
+            f"Error: Loop id={loop_id} is triggered by the event {lp['event']} "
+            "and only runs when that event fires."
+        )
     try:
         event_loop = asyncio.get_event_loop()
         event_loop.create_task(client.execute_loop(lp))  # noqa: RUF006
     except RuntimeError as exc:
         return f"Error scheduling loop: {exc}"
     return f"Loop id={loop_id} '{lp['name']}' triggered manually."
+
+
+def loop_list_events() -> str:
+    """List the plugin events that loops can be triggered by.
+
+    Returns:
+        Each event's name, description, payload schema, and suggested prompt.
+    """
+    if not EVENTS:
+        return "No events available. No loaded plugin declares any."
+    lines = []
+    for name, ev in sorted(EVENTS.items()):
+        lines.append(f"{name}\n  description: {ev.description}")
+        lines.append(f"  payload schema: {json.dumps(ev.schema)}")
+        if ev.default_prompt:
+            lines.append(f"  suggested prompt: {ev.default_prompt}")
+        lines.append(f"  default tools: plugin:{ev.plugin}")
+    return "\n".join(lines)
 
 
 # ── Self-inspection tools (available during loop execution) ─────────────────
@@ -529,7 +646,9 @@ def loop_update_self(  # noqa: PLR0913
     """Update fields on the currently-executing loop.
 
     Only non-empty / non-zero arguments are applied. If *frequency* or
-    *timezone* is updated, *next_run* is automatically recomputed.
+    *timezone* is updated, *next_run* is automatically recomputed. The event
+    and tool allowlist can't be changed from here, so a run can't widen its
+    own tool access.
 
     Args:
         name: New human-readable name (leave empty to keep current).
@@ -606,10 +725,23 @@ LOOP_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "loop_list_events",
+            "description": (
+                "List the plugin events a loop can be triggered by, with their "
+                "payload schemas and suggested prompts."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "loop_create",
             "description": (
-                "Create a new scheduled loop that runs an LLM prompt at a fixed interval "
-                "and posts the result to a Discord channel. "
+                "Create a new loop that runs an LLM prompt and posts the result to a "
+                "Discord channel. A loop runs either on a schedule (set 'frequency') "
+                "or whenever a plugin event fires (set 'event'; call loop_list_events "
+                "to see available events). "
                 "Frequency format: "
                 "'every:15m' = every 15 minutes, 'every:2h' = every 2 hours, "
                 "'daily@08:00' = daily at 8 AM, 'weekdays@08:00' = Mon-Fri at 8 AM, "
@@ -629,7 +761,26 @@ LOOP_TOOLS: list[dict[str, Any]] = [
                             "When to fire the loop. Supported formats: "
                             "'every:Nm' (minutes), 'every:Nh' (hours), 'every:Nd' (days), "
                             "'daily@HH:MM', 'weekdays@HH:MM', 'weekly:DAYNAME@HH:MM'. "
-                            "Time-of-day formats use the 'timezone' field (default UTC)."
+                            "Time-of-day formats use the 'timezone' field (default UTC). "
+                            "Leave empty when setting 'event'."
+                        ),
+                    },
+                    "event": {
+                        "type": "string",
+                        "description": (
+                            "Plugin event that triggers the loop, e.g. "
+                            "'parental-controls.chores_completed'. The event's payload "
+                            "is given to the LLM when it runs. Leave empty for a "
+                            "scheduled loop."
+                        ),
+                    },
+                    "tools": {
+                        "type": "string",
+                        "description": (
+                            "Comma-separated tools the loop may use: tool names, "
+                            "'plugin:<name>' for all of a plugin's tools, or '*' for "
+                            "all tools. Defaults to '*' for scheduled loops and to the "
+                            "emitting plugin's tools for event loops."
                         ),
                     },
                     "prompt": {
@@ -668,7 +819,7 @@ LOOP_TOOLS: list[dict[str, Any]] = [
                         ),
                     },
                 },
-                "required": ["name", "frequency", "prompt", "output_channel"],
+                "required": ["name", "prompt", "output_channel"],
             },
         },
     },
@@ -690,7 +841,23 @@ LOOP_TOOLS: list[dict[str, Any]] = [
                     "name": {"type": "string", "description": "New loop name."},
                     "frequency": {
                         "type": "string",
-                        "description": "New frequency string (e.g. 'daily@08:00', 'every:15m').",
+                        "description": (
+                            "New frequency string (e.g. 'daily@08:00', 'every:15m'). "
+                            "Makes an event loop a scheduled one."
+                        ),
+                    },
+                    "event": {
+                        "type": "string",
+                        "description": (
+                            "New triggering event. Makes a scheduled loop an event loop."
+                        ),
+                    },
+                    "tools": {
+                        "type": "string",
+                        "description": (
+                            "New comma-separated tool allowlist (tool names, "
+                            "'plugin:<name>', or '*')."
+                        ),
                     },
                     "prompt": {"type": "string", "description": "New system prompt."},
                     "output_channel": {
@@ -880,6 +1047,7 @@ LOOP_TOOL_FUNCTIONS: dict[str, Callable[..., Any]] = {
     "discord_list_channels": discord_list_channels,
     "discord_list_members": discord_list_members,
     "loop_list": loop_list,
+    "loop_list_events": loop_list_events,
     "loop_get_prompt": loop_get_prompt,
     "loop_create": loop_create,
     "loop_update": loop_update,

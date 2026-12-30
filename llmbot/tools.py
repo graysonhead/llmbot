@@ -3,7 +3,7 @@
 """Simple tools integration for llmbot."""
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -662,18 +662,83 @@ def register_plugins(plugins: list["LoadedPlugin"]) -> str | None:
     return "\n\n".join(prompts) if prompts else None
 
 
-def call_tool(tool_name: str, arguments: dict[str, Any]) -> str:
+ALLOW_ALL_TOOLS = "*"
+PLUGIN_GROUP_PREFIX = "plugin:"
+
+
+def _parse_tool_allowlist(spec: str) -> set[str]:
+    return {entry.strip() for entry in spec.split(",") if entry.strip()}
+
+
+def resolve_tool_allowlist(spec: str) -> list[dict[str, Any]]:
+    """Return the loop-execution tools a loop's allowlist permits.
+
+    Args:
+        spec: Comma-separated entries, each ``*`` (every tool), a tool name, or
+            ``plugin:<name>`` (every tool that plugin provides).
+
+    Returns:
+        Matching tool definitions from :data:`LOOP_EXECUTION_TOOLS`. Entries
+        naming tools or plugins that aren't loaded are ignored.
+    """
+    entries = _parse_tool_allowlist(spec)
+    if ALLOW_ALL_TOOLS in entries:
+        return list(LOOP_EXECUTION_TOOLS)
+    plugins = {
+        e.removeprefix(PLUGIN_GROUP_PREFIX)
+        for e in entries
+        if e.startswith(PLUGIN_GROUP_PREFIX)
+    }
+    return [
+        t
+        for t in LOOP_EXECUTION_TOOLS
+        if t["function"]["name"] in entries
+        or TOOL_PLUGIN.get(t["function"]["name"]) in plugins
+    ]
+
+
+def unknown_tool_allowlist_entries(spec: str) -> list[str]:
+    """Return allowlist entries that match no loaded tool or plugin.
+
+    Args:
+        spec: A tool allowlist, as accepted by :func:`resolve_tool_allowlist`.
+
+    Returns:
+        The unrecognised entries, sorted.
+    """
+    tool_names = {t["function"]["name"] for t in LOOP_EXECUTION_TOOLS}
+    plugin_names = set(TOOL_PLUGIN.values())
+    return sorted(
+        e
+        for e in _parse_tool_allowlist(spec)
+        if e != ALLOW_ALL_TOOLS
+        and e not in tool_names
+        and e.removeprefix(PLUGIN_GROUP_PREFIX) not in plugin_names
+    )
+
+
+def call_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    allowed: Collection[str] | None = None,
+) -> str:
     """Call a tool by name with arguments.
 
     Args:
         tool_name: Name of the tool to call
         arguments: Arguments to pass to the tool
+        allowed: Tool names the caller offered to the model, or None for any.
+            Models sometimes call tools they weren't given, so this is
+            enforced here rather than trusted.
 
     Returns:
         String result from the tool
     """
     if tool_name not in TOOL_FUNCTIONS:
         return f"Unknown tool: {tool_name}"
+    if allowed is not None and tool_name not in allowed:
+        logger.warning("Refused call to tool %r: not offered to the model", tool_name)
+        return f"Tool {tool_name} is not available here"
 
     try:
         logger.info("Calling tool: %s with args: %s", tool_name, arguments)
@@ -721,6 +786,7 @@ def chat_with_tools(
         "Sending message to backend with %d tools available", len(backend_tools)
     )
 
+    allowed = {t["function"]["name"] for t in active_tools}
     tool_log: list[dict[str, Any]] = []
     conversation = messages.copy()
     response = backend.api_chat(conversation, system, tools=backend_tools, model=model)
@@ -735,7 +801,7 @@ def chat_with_tools(
 
         for tc in tool_calls:
             logger.info("Executing tool call: %s(%s)", tc["name"], tc["arguments"])
-            tool_result = call_tool(tc["name"], tc["arguments"])
+            tool_result = call_tool(tc["name"], tc["arguments"], allowed)
             conversation.append(backend.make_tool_result_message(tc["id"], tool_result))
             tool_log.append(
                 {

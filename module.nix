@@ -100,6 +100,7 @@ in
           google-auth
           google-auth-oauthlib
           icalendar
+          jsonschema
           mcp
           ollama
           python-multipart
@@ -170,6 +171,32 @@ in
           };
         }
       '';
+    };
+
+    hooks = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Serve the hooks endpoint (`POST /hooks/<plugin>/<event>`) that lets
+          external apps fire plugin events. It only starts if a loaded plugin
+          declares events. Each plugin's bearer token is read from
+          `LLMBOT_HOOK_TOKEN_<PLUGIN>` (upper-cased, `-` replaced by `_`), so
+          put it in that plugin's `environmentFile`.
+        '';
+      };
+
+      host = mkOption {
+        type = types.str;
+        default = "127.0.0.1";
+        description = "Address the hooks endpoint binds to. Separate from the (unauthenticated) web UI.";
+      };
+
+      port = mkOption {
+        type = types.port;
+        default = 8090;
+        description = "Port the hooks endpoint listens on.";
+      };
     };
 
     systemMessage = mkOption {
@@ -257,6 +284,8 @@ in
           "REQUEST_TIMEOUT=${toString cfg.requestTimeout}"
           "SEARXNG_URL=${cfg.searxngUrl}"
           "LLMBOT_PLUGIN_CONFIG=${pluginConfig}"
+          "LLMBOT_HOOKS_HOST=${cfg.hooks.host}"
+          "LLMBOT_HOOKS_PORT=${toString cfg.hooks.port}"
         ] ++ optionals (cfg.discordToken != "") [
           "DISCORD_BOT_TOKEN=${cfg.discordToken}"
         ] ++ optionals (cfg.systemMessage != null) [
@@ -283,7 +312,7 @@ in
       in ''
         ${credentialSetup}
         ${systemMessageFileSetup}
-        exec ${pythonEnv}/bin/llmbot discord
+        exec ${pythonEnv}/bin/llmbot discord${optionalString (!cfg.hooks.enable) " --no-hooks"}
       '';
     };
   };

@@ -70,27 +70,6 @@ def entry_points(monkeypatch):
     return install
 
 
-@pytest.fixture(autouse=True)
-def restore_registries():
-    """Undo in-place registry mutations made by register_plugins."""
-    saved = (
-        list(tools.TOOLS),
-        dict(tools.TOOL_FUNCTIONS),
-        list(tools.LOOP_EXECUTION_TOOLS),
-        dict(tools.LOOP_EXECUTION_TOOL_FUNCTIONS),
-        dict(tools.TOOL_PLUGIN),
-    )
-    yield
-    tools.TOOLS[:] = saved[0]
-    tools.TOOL_FUNCTIONS.clear()
-    tools.TOOL_FUNCTIONS.update(saved[1])
-    tools.LOOP_EXECUTION_TOOLS[:] = saved[2]
-    tools.LOOP_EXECUTION_TOOL_FUNCTIONS.clear()
-    tools.LOOP_EXECUTION_TOOL_FUNCTIONS.update(saved[3])
-    tools.TOOL_PLUGIN.clear()
-    tools.TOOL_PLUGIN.update(saved[4])
-
-
 class TestLoadPlugins:
     """Discovery, settings, and failure handling."""
 

@@ -26,7 +26,7 @@
     <thead class="table-dark">
       <tr>
         <th>Name</th>
-        <th>Frequency</th>
+        <th>Trigger</th>
         <th>Channel</th>
         <th>Status</th>
         <th>Last Run</th>
@@ -41,7 +41,10 @@
           <a href="/loops/{{ lp.id }}/edit">{{ lp.name }}</a>
           {% if lp.model %}<br><small class="text-muted">model: {{ lp.model }}</small>{% endif %}
         </td>
-        <td><code>{{ lp.frequency }}</code></td>
+        <td>
+          {% if lp.event %}event <code>{{ lp.event }}</code>{% else %}<code>{{ lp.frequency }}</code>{% endif %}
+          <br><small class="text-muted">tools: {{ lp.tools }}</small>
+        </td>
         <td><code>{{ lp.output_channel }}</code>{% if lp.target %} <small class="text-muted">{{ lp.target }}</small>{% endif %}</td>
         <td>
           {% if lp.enabled %}
@@ -51,7 +54,7 @@
           {% endif %}
         </td>
         <td><small>{{ lp.last_run or "—" }}</small></td>
-        <td><small>{{ lp.next_run }}</small></td>
+        <td><small>{{ lp.next_run or "on event" }}</small></td>
         <td>
           <div class="d-flex gap-1 flex-wrap">
             <a href="/loops/{{ lp.id }}/edit" class="btn btn-sm btn-outline-secondary">Edit</a>
@@ -64,10 +67,12 @@
               <button type="submit" class="btn btn-sm btn-outline-success">Enable</button>
             </form>
             {% endif %}
+            {% if not lp.event %}
             <form method="post" action="/loops/{{ lp.id }}/run">
               <button type="submit" class="btn btn-sm btn-outline-primary"
                       title="Queue for next scheduler tick">Run Now</button>
             </form>
+            {% endif %}
             <form method="post" action="/loops/{{ lp.id }}/delete"
                   onsubmit="return confirm('Delete loop {{ lp.name }}?')">
               <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>

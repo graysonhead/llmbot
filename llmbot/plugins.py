@@ -12,6 +12,10 @@ The entry point must resolve to a callable taking the plugin's settings dict
 and returning a :class:`PluginSpec`-shaped dict. Plugins never need to import
 llmbot; the contract is purely by convention.
 
+A plugin may also declare *events*: things that happen in the plugin's app
+which external callers push to llmbot's hooks endpoint
+(``POST /hooks/<plugin>/<event>``) to trigger loops bound to them.
+
 Settings come from a JSON file mapping entry-point name to that plugin's
 settings object (the NixOS module generates it from
 ``services.llmbot.plugins.<name>.settings``). A plugin with no entry in the
@@ -20,15 +24,32 @@ file receives ``{}``.
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
+from jsonschema.validators import validator_for  # type: ignore[import-untyped]
+
 logger = logging.getLogger(__name__)
 
 ENTRY_POINT_GROUP = "llmbot.plugins"
+
+# Event names appear in hook URLs, so keep them URL-safe.
+_EVENT_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+class EventSpec(TypedDict):
+    """Shape of one entry in a plugin's ``events`` mapping."""
+
+    description: str
+    """What happened, shown to the LLM when the event fires."""
+    payload: NotRequired[dict[str, Any]]
+    """JSON Schema that incoming payloads must satisfy. Default: any object."""
+    default_prompt: NotRequired[str]
+    """Suggested loop prompt for workflows bound to this event."""
 
 
 class PluginSpec(TypedDict):
@@ -40,6 +61,8 @@ class PluginSpec(TypedDict):
     """Mapping of tool name to a synchronous callable implementing it."""
     system_prompt: NotRequired[str]
     """Optional text appended to the bot's system message."""
+    events: NotRequired[dict[str, EventSpec]]
+    """Events external apps can push to llmbot, keyed by event name."""
 
 
 class PluginToolCollisionError(Exception):
@@ -54,15 +77,25 @@ class LoadedPlugin:
     tools: list[dict[str, Any]]
     functions: dict[str, Callable[..., Any]]
     system_prompt: str | None = None
+    events: dict[str, EventSpec] = field(default_factory=dict)
     tool_names: list[str] = field(init=False)
 
     def __post_init__(self) -> None:
-        """Validate that every declared tool has an implementation."""
+        """Validate tool implementations and event declarations."""
         self.tool_names = [t["function"]["name"] for t in self.tools]
         missing = [n for n in self.tool_names if n not in self.functions]
         if missing:
             msg = f"plugin {self.name!r} declares tools with no function: {missing}"
             raise ValueError(msg)
+        for event_name, event in self.events.items():
+            if not _EVENT_NAME_RE.fullmatch(event_name):
+                msg = f"plugin {self.name!r} event name {event_name!r} must match {_EVENT_NAME_RE.pattern}"
+                raise ValueError(msg)
+            if not event.get("description"):
+                msg = f"plugin {self.name!r} event {event_name!r} has no description"
+                raise ValueError(msg)
+            schema = event.get("payload", {"type": "object"})
+            validator_for(schema).check_schema(schema)
 
 
 def read_plugin_config(config_path: Path | None) -> dict[str, dict[str, Any]]:
@@ -110,15 +143,17 @@ def load_plugins(config_path: Path | None = None) -> list[LoadedPlugin]:
                 tools=list(spec["tools"]),
                 functions=dict(spec["functions"]),
                 system_prompt=spec.get("system_prompt") or None,
+                events=dict(spec.get("events", {})),
             )
         except Exception:
             logger.exception("Failed to load plugin %r; skipping it", ep.name)
             continue
         logger.info(
-            "Loaded plugin %r with %d tools: %s",
+            "Loaded plugin %r with %d tools: %s; events: %s",
             plugin.name,
             len(plugin.tool_names),
             ", ".join(plugin.tool_names),
+            ", ".join(plugin.events) or "(none)",
         )
         loaded.append(plugin)
     return loaded

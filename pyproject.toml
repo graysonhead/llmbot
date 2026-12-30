@@ -34,6 +34,7 @@ dependencies = [
   "google-auth-oauthlib",
   "icalendar",
   "jinja2",
+  "jsonschema",
   "mcp",
   "ollama",
   "python-multipart",

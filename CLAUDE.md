@@ -42,6 +42,7 @@ nix develop
 - `llmbot/cli.py` - Main CLI entry point using Click
 - `llmbot/utils.py` - Utility functions (currently contains safe_divide)
 - `llmbot/plugins.py` - Plugin discovery via the `llmbot.plugins` entry-point group
+- `llmbot/hooks.py` - Plugin event registry and the `POST /hooks/<plugin>/<event>` endpoint that triggers event-bound loops
 - `llmbot/resources/` - Package resources including help text
 - `tests/` - Test suite with pytest
 

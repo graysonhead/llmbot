@@ -11,8 +11,15 @@ import uvicorn  # type: ignore[import-untyped]
 
 from .backends import ClaudeBackend, LLMBackend, OllamaBackend
 from .caldav_tools import get_caldav_context
-from .discord_bot import start_discord_bot
+from .discord_bot import create_discord_bot, run_discord_bot
 from .gcal_tools import get_gcal_context
+from .hooks import (
+    EVENTS,
+    create_hooks_app,
+    plugin_token,
+    register_events,
+    token_env_var,
+)
 from .mcp import start_mcp_server  # type: ignore[import-untyped]
 from .memory import MemoryStore
 from .plugins import PluginToolCollisionError, load_plugins
@@ -74,6 +81,7 @@ def _load_plugins(plugin_config: str | None) -> str | None:
     except PluginToolCollisionError as e:
         click.echo(f"Error: {e}", err=True)
         raise click.Abort from e
+    register_events(plugins)
     for plugin in plugins:
         click.echo(
             f"Plugin {plugin.name!r} loaded: {', '.join(plugin.tool_names)}", err=True
@@ -247,6 +255,24 @@ def query(  # noqa: PLR0913
     envvar="WEBUI_URL",
     help="Override base URL for web UI links in Discord messages (also reads WEBUI_URL)",
 )
+@click.option(
+    "--no-hooks", is_flag=True, help="Disable the hooks endpoint for plugin events"
+)
+@click.option(
+    "--hooks-host",
+    default="127.0.0.1",
+    envvar="LLMBOT_HOOKS_HOST",
+    help="Hooks endpoint bind host (also reads LLMBOT_HOOKS_HOST)",
+    show_default=True,
+)
+@click.option(
+    "--hooks-port",
+    default=8090,
+    type=int,
+    envvar="LLMBOT_HOOKS_PORT",
+    help="Hooks endpoint bind port (also reads LLMBOT_HOOKS_PORT)",
+    show_default=True,
+)
 @plugin_config_option
 def discord(  # noqa: C901, PLR0912, PLR0913, PLR0915
     host: str,
@@ -267,6 +293,9 @@ def discord(  # noqa: C901, PLR0912, PLR0913, PLR0915
     webui_host: str,
     webui_port: int,
     webui_url: str | None,
+    no_hooks: bool,
+    hooks_host: str,
+    hooks_port: int,
     plugin_config: str | None,
 ) -> None:
     """Start the Discord bot."""
@@ -333,8 +362,7 @@ def discord(  # noqa: C901, PLR0912, PLR0913, PLR0915
         webui_url = f"http://{webui_host}:{webui_port}"
     else:
         webui_url = None
-    bot_coro = start_discord_bot(
-        discord_token,
+    bot = create_discord_bot(
         llm_backend,
         searxng_url=searxng_url,
         request_timeout=timeout,
@@ -345,27 +373,52 @@ def discord(  # noqa: C901, PLR0912, PLR0913, PLR0915
         consolidation_threshold=consolidation_threshold,
         webui_url=webui_url,
     )
+    services = [run_discord_bot(bot, discord_token)]
+
+    if no_webui:
+        pass
+    elif memory_store is None:
+        click.echo("Web UI disabled: requires memory store (--no-memory was set)")
+    else:
+        webui_app = create_app(memory_store, backend=llm_backend)
+        services.append(
+            uvicorn.Server(
+                uvicorn.Config(
+                    webui_app, host=webui_host, port=webui_port, log_level="warning"
+                )
+            ).serve()
+        )
+        click.echo(f"Web UI available at http://{webui_host}:{webui_port}/")
+
+    if no_hooks or not EVENTS:
+        pass
+    elif memory_store is None:
+        click.echo("Hooks disabled: requires memory store (--no-memory was set)")
+    else:
+        for plugin in sorted({ev.plugin for ev in EVENTS.values()}):
+            if plugin_token(plugin) is None:
+                click.echo(
+                    f"Warning: plugin {plugin!r} declares events but "
+                    f"{token_env_var(plugin)} is not set; its hooks will reject all requests",
+                    err=True,
+                )
+        hooks_app = create_hooks_app(memory_store, bot.run_event)
+        services.append(
+            uvicorn.Server(
+                uvicorn.Config(
+                    hooks_app, host=hooks_host, port=hooks_port, log_level="warning"
+                )
+            ).serve()
+        )
+        click.echo(f"Hooks listening on http://{hooks_host}:{hooks_port}/hooks/")
 
     click.echo("Starting Discord bot...")
     try:
-        if no_webui or memory_store is None:
-            if not no_webui and memory_store is None:
-                click.echo(
-                    "Web UI disabled: requires memory store (--no-memory was set)"
-                )
-            asyncio.run(bot_coro)
-        else:
-            webui_app = create_app(memory_store, backend=llm_backend)
-            config = uvicorn.Config(
-                webui_app, host=webui_host, port=webui_port, log_level="warning"
-            )
-            server = uvicorn.Server(config)
-            click.echo(f"Web UI available at http://{webui_host}:{webui_port}/")
 
-            async def _run() -> None:
-                await asyncio.gather(bot_coro, server.serve())
+        async def _run() -> None:
+            await asyncio.gather(*services)
 
-            asyncio.run(_run())
+        asyncio.run(_run())
     except KeyboardInterrupt:
         click.echo("\nBot stopped by user")
     except Exception as e:
@@ -383,12 +436,17 @@ def plugins(plugin_config: str | None) -> None:
         name = tool["function"]["name"]
         if name in TOOL_PLUGIN:
             plugin_tools.setdefault(TOOL_PLUGIN[name], []).append(name)
-    if not plugin_tools:
+    plugin_events: dict[str, list[str]] = {}
+    for event in EVENTS.values():
+        plugin_events.setdefault(event.plugin, []).append(event.name)
+    if not plugin_tools and not plugin_events:
         click.echo("No plugins loaded.")
-    for plugin_name, names in sorted(plugin_tools.items()):
+    for plugin_name in sorted(plugin_tools.keys() | plugin_events.keys()):
         click.echo(f"{plugin_name}:")
-        for name in names:
+        for name in plugin_tools.get(plugin_name, []):
             click.echo(f"  {name}")
+        for name in sorted(plugin_events.get(plugin_name, [])):
+            click.echo(f"  event: {plugin_name}.{name}")
     if prompt:
         click.echo(f"\nSystem prompt additions:\n{prompt}")
 
@@ -471,8 +529,11 @@ def mcp() -> None:
 )
 @click.option("--host", default="127.0.0.1", help="Bind host")
 @click.option("--port", default=8080, type=int, help="Bind port")
-def webui(db_path: str | None, host: str, port: int) -> None:
+@plugin_config_option
+def webui(db_path: str | None, host: str, port: int, plugin_config: str | None) -> None:
     """Start the web UI admin panel."""
+    # Loop forms validate event names and tool allowlists against plugins.
+    _load_plugins(plugin_config)
     resolved_db_path = (
         Path(db_path) if db_path else Path.home() / ".local/share/llmbot/memory.db"
     )
