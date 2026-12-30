@@ -717,12 +717,39 @@ def unknown_tool_allowlist_entries(spec: str) -> list[str]:
     )
 
 
+class UnknownToolError(LookupError):
+    """Raised when a tool name isn't in the registry."""
+
+
+def invoke_tool(tool_name: str, arguments: dict[str, Any]) -> str:
+    """Call a tool by name, letting its errors propagate.
+
+    Args:
+        tool_name: Name of the tool to call.
+        arguments: Arguments to pass to the tool.
+
+    Returns:
+        The tool's result as a string.
+
+    Raises:
+        UnknownToolError: If no tool has that name.
+    """
+    func = TOOL_FUNCTIONS.get(tool_name)
+    if func is None:
+        msg = f"Unknown tool: {tool_name}"
+        raise UnknownToolError(msg)
+    logger.info("Calling tool: %s with args: %s", tool_name, arguments)
+    result = func(**arguments)
+    logger.info("Tool result: %s", result)
+    return str(result)
+
+
 def call_tool(
     tool_name: str,
     arguments: dict[str, Any],
     allowed: Collection[str] | None = None,
 ) -> str:
-    """Call a tool by name with arguments.
+    """Call a tool by name with arguments, returning errors as text.
 
     Args:
         tool_name: Name of the tool to call
@@ -741,11 +768,7 @@ def call_tool(
         return f"Tool {tool_name} is not available here"
 
     try:
-        logger.info("Calling tool: %s with args: %s", tool_name, arguments)
-        func = TOOL_FUNCTIONS[tool_name]
-        result = func(**arguments)
-        logger.info("Tool result: %s", result)
-        return str(result)
+        return invoke_tool(tool_name, arguments)
     except Exception as e:
         error_msg = f"Error calling tool {tool_name}: {e}"
         logger.exception(error_msg)

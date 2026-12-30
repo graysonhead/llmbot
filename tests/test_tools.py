@@ -436,3 +436,43 @@ class TestGetCurrentTime:
         date1 = time1.split(" ")[0]
         date2 = time2.split(" ")[0]
         assert date1 == date2  # Same date
+
+
+class TestInvokeTool:
+    """invoke_tool raises; call_tool wraps it and returns text."""
+
+    def test_invoke_returns_string(self):
+        """Returns the result as a string."""
+        assert llmbot.tools.invoke_tool("add_numbers", {"a": 2, "b": 3}) == "5"
+
+    def test_invoke_unknown_raises(self):
+        """Raises on an unknown tool."""
+        with pytest.raises(llmbot.tools.UnknownToolError):
+            llmbot.tools.invoke_tool("no_such_tool", {})
+
+    def test_invoke_propagates_tool_error(self):
+        """Lets the tool's own error through."""
+        with pytest.raises(ValueError, match="zero"):
+            llmbot.tools.invoke_tool("divide_numbers", {"a": 1, "b": 0})
+
+    def test_call_tool_success(self):
+        """Returns the result unchanged."""
+        assert llmbot.tools.call_tool("add_numbers", {"a": 2, "b": 3}) == "5"
+
+    def test_call_tool_unknown(self):
+        """Reports an unknown tool as text."""
+        assert (
+            llmbot.tools.call_tool("no_such_tool", {}) == "Unknown tool: no_such_tool"
+        )
+
+    def test_call_tool_error_is_text(self):
+        """Reports a tool error as text."""
+        result = llmbot.tools.call_tool("divide_numbers", {"a": 1, "b": 0})
+        assert result.startswith("Error calling tool divide_numbers: ")
+
+    def test_call_tool_not_allowed(self):
+        """Refuses a tool outside the allowlist."""
+        result = llmbot.tools.call_tool(
+            "add_numbers", {"a": 1, "b": 1}, allowed={"get_taf"}
+        )
+        assert result == "Tool add_numbers is not available here"
