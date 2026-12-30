@@ -233,6 +233,65 @@ To bind a loop to an event, ask the bot (it has `loop_list_events` and `loop_cre
 
 What a loop posts is added to the channel's history, along with a short note about the event that triggered it. If the loop asks a question ("Alice finished her chores. Want me to give her an hour?"), a plain reply in the channel has the context it needs.
 
+## Remote MCP server (Claude connector)
+
+`llmbot mcp --transport http` serves llmbot's tools as a remote MCP server, so Claude can use them as a custom connector. Authentication is a single static bearer token. There is no OAuth: the server doesn't serve or advertise any OAuth metadata.
+
+**What it exposes.** By default it exposes every tool, plugin tools included, with three exceptions:
+
+- `discord_*` and `loop_*` tools are never exposed. They need the Discord bot and the memory DB.
+- `*_delete_*` tools are exposed only with `--allow-destructive`.
+- A tool group is hidden until its credentials are set, so Claude never sees tools that can only fail. CalDAV needs `CALDAV_URL`, `CALDAV_USER` and `CALDAV_PASSWORD`. Google Calendar needs `GCAL_URL` and the three `GOOGLE_*` variables. IMAP needs `IMAP_USER` and `IMAP_PASSWORD`. On-call needs `ONCALL_WEBCAL_URL`.
+
+To narrow the set, pass `--tools` with fnmatch patterns or `plugin:<name>` entries, e.g. `--tools 'get_*,caldav_*,plugin:parental-controls'`. The same exceptions still apply. Tools carry read-only and destructive hints, and the server lists the names it exposes on stderr at startup.
+
+**Token.** Generate one with `openssl rand -base64 48`. llmbot reads it only from a file (`--token-file`) and refuses to start if it's shorter than 32 bytes. It never logs the token. Every path returns `401` without it. To rotate the token, write a new file, restart the server and update the connector.
+
+**Reverse proxy.** Claude reaches connectors from Anthropic's cloud, so the server must be public, over HTTPS, on port 443. llmbot speaks plain HTTP on loopback (`127.0.0.1:8765/mcp` by default) and doesn't configure the proxy itself. The proxy should:
+
+- terminate TLS on 443 and forward to the loopback port;
+- pass the `Host` header through unchanged. llmbot answers `421` to any Host not listed in `--allowed-host`, and the proxy should reject those first;
+- cap request bodies (1 MiB is plenty) and rate-limit per IP;
+- optionally allow only Anthropic's outbound ranges (`160.79.104.0/21`, `153.61.208.0/20`). Every Anthropic customer shares those ranges, so they cut noise but don't authenticate anyone.
+
+**NixOS.** The module runs the server as its own hardened `llmbot-mcp` unit, independent of the Discord bot:
+
+```nix
+services.llmbot.mcp = {
+  enable = true;
+  publicHostnames = [ "llmbot-mcp.example.net" ];  # accepted Host headers
+  tokenFile = config.age.secrets.llmbot-mcp-token.path;  # via LoadCredential
+  environmentFile = config.age.secrets.llmbot-env.path;  # tool credentials; may be the bot's file
+  # tools = [ "get_*" "caldav_*" ];  # default: everything allowed (see above)
+  # allowDestructive = false;
+  # listenAddress = "127.0.0.1"; port = 8765; path = "/mcp";
+};
+```
+
+Plugins configured under `services.llmbot.plugins` are loaded here too. The module doesn't open the firewall; the proxy owns 443.
+
+**Adding it to Claude.** Open the custom connector form:
+
+- on claude.ai: the connectors page, then **Add**, then **Add custom connector**;
+- in Claude Duet: Settings > Plugins.
+
+Enter `https://<host>/mcp` with no port. Choose API key sign-in with `Authorization: Bearer`, and paste the token. Everyone who uses the connector shares that key, so this is a single-user setup.
+
+**Checking it by hand:**
+
+```sh
+H=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H "Authorization: Bearer $(cat token)")
+curl -s "${H[@]}" https://<host>/mcp \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
+curl -s "${H[@]}" -H 'MCP-Protocol-Version: 2025-06-18' https://<host>/mcp \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+curl -s -o /dev/null -w '%{http_code}\n' https://<host>/mcp -d '{}'   # 401
+```
+
+The server answers with plain JSON (`json_response=True`). It hasn't been tested against Claude itself yet. If Claude can't list the tools, switch it to SSE streaming first (`json_response` in `llmbot/mcp.py`).
+
+Without flags, `llmbot mcp` serves the same tools over stdio for local MCP clients.
+
 ## Usage
 
 ### CLI Query
@@ -317,6 +376,21 @@ Same backend/model flags as `query`, plus:
 | `--no-hooks` | off | Don't serve the hooks endpoint for plugin events |
 | `--hooks-host` | `127.0.0.1` | Hooks endpoint bind host (`$LLMBOT_HOOKS_HOST`) |
 | `--hooks-port` | `8090` | Hooks endpoint bind port (`$LLMBOT_HOOKS_PORT`) |
+
+#### `llmbot mcp`
+
+| Flag | Env var | Default | Description |
+|---|---|---|---|
+| `--transport` | `$LLMBOT_MCP_TRANSPORT` | `stdio` | `stdio` or `http` |
+| `--host` | `$LLMBOT_MCP_HOST` | `127.0.0.1` | HTTP bind address |
+| `--port` | `$LLMBOT_MCP_PORT` | `8765` | HTTP bind port |
+| `--path` | `$LLMBOT_MCP_PATH` | `/mcp` | HTTP endpoint path |
+| `--token-file` | `$LLMBOT_MCP_TOKEN_FILE` | — | Bearer token file (required for `http`) |
+| `--allowed-host` | `$LLMBOT_MCP_ALLOWED_HOSTS` | — | Accepted Host header; repeatable or comma list (required for `http`) |
+| `--tools` | `$LLMBOT_MCP_TOOLS` | all allowed | fnmatch patterns or `plugin:<name>`; repeatable or comma list |
+| `--allow-destructive` | `$LLMBOT_MCP_ALLOW_DESTRUCTIVE` | off | Also expose `*_delete_*` tools |
+| `--searxng-url` | `$SEARXNG_URL` | `http://localhost:8080/search` | SearXNG URL for web search tool |
+| `--plugin-config` | `$LLMBOT_PLUGIN_CONFIG` | — | JSON file of per-plugin settings |
 
 ## Develop
 

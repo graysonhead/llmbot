@@ -43,6 +43,8 @@ nix develop
 - `llmbot/utils.py` - Utility functions (currently contains safe_divide)
 - `llmbot/plugins.py` - Plugin discovery via the `llmbot.plugins` entry-point group
 - `llmbot/hooks.py` - Plugin event registry and the `POST /hooks/<plugin>/<event>` endpoint that triggers event-bound loops
+- `llmbot/mcp.py` - MCP server (mcp 2.x low-level `Server`) over stdio or streamable HTTP; `BearerAuth` ASGI middleware guards every HTTP path with one static token (no OAuth)
+- `llmbot/mcp_tools.py` - Which tools the MCP server exposes (never `discord_*`/`loop_*`; deletes opt-in; groups hidden until their env is set) and their MCP annotations
 - `llmbot/resources/` - Package resources including help text
 - `tests/` - Test suite with pytest
 
