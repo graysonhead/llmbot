@@ -65,6 +65,8 @@ let
       hash = "sha256-j+//jcMDTie7gNZ8Zx64qbxCTA70wIJu2/8wTM7/Q7s=";
     };
     build-system = with pkgs.python3Packages; [ flit-core ];
+    # 3.1.5 declares flit_core<4; nixpkgs now ships 4.x, which builds it fine.
+    pypaBuildFlags = [ "--skip-dependency-check" ];
     dependencies = with pkgs.python3Packages; [ markupsafe babel ];
     doCheck = false;
   };
