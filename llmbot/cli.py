@@ -20,7 +20,7 @@ from .hooks import (
     register_events,
     token_env_var,
 )
-from .mcp import build_server, run_stdio
+from .mcp import build_http_app, build_server, read_token, run_http, run_stdio
 from .mcp_tools import select_tools
 from .memory import MemoryStore
 from .plugins import PluginToolCollisionError, load_plugins
@@ -508,16 +508,106 @@ def gcal_auth(client_id: str | None, client_secret: str | None) -> None:
     click.echo(f'export GOOGLE_REFRESH_TOKEN="{credentials.refresh_token}"')
 
 
+def _split_commas(
+    _ctx: click.Context, _param: click.Parameter, value: tuple[str, ...]
+) -> list[str]:
+    """Flatten repeated options that may also hold comma-separated lists."""
+    return [item.strip() for v in value for item in v.split(",") if item.strip()]
+
+
 @main.command()
+@click.option(
+    "--transport",
+    type=click.Choice(["stdio", "http"]),
+    default="stdio",
+    envvar="LLMBOT_MCP_TRANSPORT",
+    show_default=True,
+    help="stdio for local clients; http for remote ones such as Claude connectors",
+)
+@click.option(
+    "--host", default="127.0.0.1", envvar="LLMBOT_MCP_HOST", show_default=True
+)
+@click.option(
+    "--port", default=8765, type=int, envvar="LLMBOT_MCP_PORT", show_default=True
+)
+@click.option("--path", default="/mcp", envvar="LLMBOT_MCP_PATH", show_default=True)
+@click.option(
+    "--token-file",
+    default=None,
+    envvar="LLMBOT_MCP_TOKEN_FILE",
+    help="File holding the bearer token (required for http; at least 32 bytes)",
+)
+@click.option(
+    "--allowed-host",
+    "allowed_hosts",
+    multiple=True,
+    envvar="LLMBOT_MCP_ALLOWED_HOSTS",
+    callback=_split_commas,
+    help="Accepted Host header, e.g. the public hostname (repeatable or comma list; required for http)",
+)
+@click.option(
+    "--tools",
+    "tool_patterns",
+    multiple=True,
+    envvar="LLMBOT_MCP_TOOLS",
+    callback=_split_commas,
+    help="Expose only tools matching these fnmatch patterns or plugin:<name> (repeatable or comma list)",
+)
+@click.option(
+    "--allow-destructive",
+    is_flag=True,
+    envvar="LLMBOT_MCP_ALLOW_DESTRUCTIVE",
+    help="Also expose *_delete_* tools",
+)
+@click.option(
+    "--searxng-url",
+    default="http://localhost:8080/search",
+    envvar="SEARXNG_URL",
+    help="SearXNG instance URL for web search (also reads SEARXNG_URL)",
+)
 @plugin_config_option
-def mcp(plugin_config: str | None) -> None:
-    """Start the MCP server for tool integration."""
+def mcp(  # noqa: PLR0913
+    transport: str,
+    host: str,
+    port: int,
+    path: str,
+    token_file: str | None,
+    allowed_hosts: list[str],
+    tool_patterns: list[str],
+    searxng_url: str,
+    plugin_config: str | None,
+    *,
+    allow_destructive: bool,
+) -> None:
+    """Start the MCP server, over stdio or streamable HTTP."""
+    token = b""
+    if transport == "http":
+        if not token_file:
+            msg = "--token-file is required for --transport http"
+            raise click.UsageError(msg)
+        if not allowed_hosts:
+            msg = "--allowed-host is required for --transport http"
+            raise click.UsageError(msg)
+        try:
+            token = read_token(token_file)
+        except (OSError, ValueError) as e:
+            raise click.UsageError(str(e)) from e
+
+    set_tool_config(searxng_url)
     instructions = _load_plugins(plugin_config)
-    exposed = select_tools(None, allow_destructive=False, env=os.environ)
+    exposed = select_tools(
+        tool_patterns or None, allow_destructive=allow_destructive, env=os.environ
+    )
+    names = ", ".join(t["function"]["name"] for t in exposed) or "(none)"
+    click.echo(f"MCP tools exposed: {names}", err=True)
     server = build_server(exposed, instructions)
-    click.echo("Starting MCP server...", err=True)
     try:
-        asyncio.run(run_stdio(server))
+        if transport == "http":
+            click.echo(f"Serving MCP on http://{host}:{port}{path}", err=True)
+            app = build_http_app(server, token, allowed_hosts, path)
+            asyncio.run(run_http(app, host, port))
+        else:
+            asyncio.run(run_stdio(server))
     except KeyboardInterrupt:
         click.echo("\nMCP server stopped by user")
     except Exception as e:
