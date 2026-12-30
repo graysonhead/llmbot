@@ -121,6 +121,11 @@
           llmbot = package;
         };
 
+        checks.mcp-module = import ./nix/tests/mcp-module.nix {
+          inherit pkgs;
+          llmbot = package;
+        };
+
         ## Project development shell output:
         devShells = {
           default = pkgs.mkShell {

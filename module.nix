@@ -70,6 +70,26 @@ let
     dependencies = with pkgs.python3Packages; [ markupsafe babel ];
     doCheck = false;
   };
+
+  hardening = {
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    ProtectKernelTunables = true;
+    ProtectKernelModules = true;
+    ProtectControlGroups = true;
+    RestrictRealtime = true;
+    RestrictNamespaces = true;
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    RestrictAddressFamilies = [ "AF_INET" "AF_INET6" ];
+    SystemCallFilter = [ "@system-service" "~@privileged" ];
+  };
+
+  pluginEnvironmentFiles =
+    filter (f: f != null) (mapAttrsToList (_: p: p.environmentFile) cfg.plugins);
+
+  isLoopback = a: a == "127.0.0.1" || a == "::1" || a == "localhost";
 in
 {
   imports = [
@@ -230,16 +250,87 @@ in
       description = "Logging level.";
       default = "INFO";
     };
+
+    mcp = {
+      enable = mkEnableOption ''
+        the llmbot remote MCP server (`llmbot-mcp` unit), which exposes
+        llmbot's tools over streamable HTTP behind a static bearer token.
+        It runs independently of the Discord bot. Put a TLS reverse proxy on
+        443 in front of it; this module doesn't configure one or open the
+        firewall
+      '';
+
+      listenAddress = mkOption {
+        type = types.str;
+        default = "127.0.0.1";
+        description = "Address to bind. Keep it on loopback and let the reverse proxy reach it.";
+      };
+
+      port = mkOption {
+        type = types.port;
+        default = 8765;
+        description = "Port to bind.";
+      };
+
+      path = mkOption {
+        type = types.str;
+        default = "/mcp";
+        description = "Endpoint path.";
+      };
+
+      publicHostnames = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "llmbot-mcp.example.net" ];
+        description = ''
+          Host header values to accept, i.e. the public name(s) the proxy
+          serves. Requests with any other Host get 421. The proxy must pass
+          the Host header through unchanged.
+        '';
+      };
+
+      tokenFile = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = ''
+          File holding the bearer token (at least 32 bytes; generate one with
+          `openssl rand -base64 48`). Loaded with LoadCredential, so pass a
+          path outside the Nix store, such as an agenix secret.
+        '';
+      };
+
+      tools = mkOption {
+        type = types.nullOr (types.nonEmptyListOf types.str);
+        default = null;
+        example = [ "get_*" "caldav_*" "plugin:parental-controls" ];
+        description = ''
+          Expose only tools matching these fnmatch patterns or
+          `plugin:<name>` entries. null exposes every tool, plugin tools
+          included. `discord_*` and `loop_*` tools are never exposed, and
+          tool groups whose credentials are missing are hidden.
+        '';
+      };
+
+      allowDestructive = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Also expose `*_delete_*` tools.";
+      };
+
+      environmentFile = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = ''
+          Environment file with tool credentials (CalDAV, IMAP, Google
+          Calendar, on-call). It can be the same file as
+          services.llmbot.environmentFile.
+        '';
+      };
+    };
   };
 
-  config = mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = cfg.discordToken != "" || cfg.discordTokenFile != null || cfg.environmentFile != null;
-        message = "services.llmbot: either discordToken, discordTokenFile, or environmentFile must be set";
-      }
-    ];
-
+  config = mkMerge [
+  (mkIf (cfg.enable || cfg.mcp.enable) {
     users.users.llmbot = mkIf (cfg.user == "llmbot") {
       description = "llmbot service user";
       group = cfg.group;
@@ -247,32 +338,27 @@ in
     };
 
     users.groups.llmbot = mkIf (cfg.group == "llmbot") {};
+  })
+
+  (mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.discordToken != "" || cfg.discordTokenFile != null || cfg.environmentFile != null;
+        message = "services.llmbot: either discordToken, discordTokenFile, or environmentFile must be set";
+      }
+    ];
 
     systemd.services.llmbot = {
       description = "llmbot Discord LLM gateway";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" ];
 
-      serviceConfig = {
+      serviceConfig = hardening // {
         Type = "exec";
         User = cfg.user;
         Group = cfg.group;
         Restart = "always";
         RestartSec = 5;
-
-        # Security options
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectControlGroups = true;
-        RestrictRealtime = true;
-        RestrictNamespaces = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" ];
-        SystemCallFilter = [ "@system-service" "~@privileged" ];
 
         # Creates /var/lib/llmbot with correct ownership for the service user
         StateDirectory = "llmbot";
@@ -296,7 +382,7 @@ in
 
         # Load secrets from files
         EnvironmentFile = optional (cfg.environmentFile != null) cfg.environmentFile
-          ++ filter (f: f != null) (mapAttrsToList (_: p: p.environmentFile) cfg.plugins);
+          ++ pluginEnvironmentFiles;
         
         # Load credentials from files using systemd's LoadCredential
         LoadCredential = mkIf (cfg.discordTokenFile != null) [
@@ -317,5 +403,63 @@ in
         exec ${pythonEnv}/bin/llmbot discord${optionalString (!cfg.hooks.enable) " --no-hooks"}
       '';
     };
-  };
+  })
+
+  (mkIf cfg.mcp.enable {
+    assertions = [
+      {
+        assertion = cfg.mcp.publicHostnames != [ ];
+        message = "services.llmbot.mcp.publicHostnames must list the public hostname(s) the reverse proxy serves";
+      }
+      {
+        assertion = cfg.mcp.tokenFile != null;
+        message = "services.llmbot.mcp.tokenFile must be set";
+      }
+    ];
+
+    warnings = optional (!isLoopback cfg.mcp.listenAddress) ''
+      services.llmbot.mcp.listenAddress is ${cfg.mcp.listenAddress}, not loopback.
+      The MCP server speaks plain HTTP; expose it only through a TLS reverse proxy.
+    '';
+
+    systemd.services.llmbot-mcp = {
+      description = "llmbot remote MCP server";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+
+      serviceConfig = hardening // {
+        Type = "exec";
+        User = cfg.user;
+        Group = cfg.group;
+        Restart = "always";
+        RestartSec = 5;
+
+        # Non-secret settings only; credentials come from environmentFile.
+        Environment = [
+          "PYTHONUNBUFFERED=1"
+          "SEARXNG_URL=${cfg.searxngUrl}"
+          "LLMBOT_PLUGIN_CONFIG=${pluginConfig}"
+          "LLMBOT_MCP_TRANSPORT=http"
+          "LLMBOT_MCP_HOST=${cfg.mcp.listenAddress}"
+          "LLMBOT_MCP_PORT=${toString cfg.mcp.port}"
+          "LLMBOT_MCP_PATH=${cfg.mcp.path}"
+          "LLMBOT_MCP_ALLOWED_HOSTS=${concatStringsSep "," cfg.mcp.publicHostnames}"
+        ] ++ optionals (cfg.mcp.tools != null) [
+          "LLMBOT_MCP_TOOLS=${concatStringsSep "," cfg.mcp.tools}"
+        ] ++ optionals cfg.mcp.allowDestructive [
+          "LLMBOT_MCP_ALLOW_DESTRUCTIVE=1"
+        ];
+
+        EnvironmentFile = optional (cfg.mcp.environmentFile != null) cfg.mcp.environmentFile
+          ++ pluginEnvironmentFiles;
+
+        LoadCredential = [ "mcp-token:${toString cfg.mcp.tokenFile}" ];
+      };
+
+      script = ''
+        exec ${pythonEnv}/bin/llmbot mcp --token-file "$CREDENTIALS_DIRECTORY/mcp-token"
+      '';
+    };
+  })
+  ];
 }

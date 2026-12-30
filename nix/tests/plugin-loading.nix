@@ -61,6 +61,28 @@ let
         assert invalid.status_code == 422, invalid.text
     assert fired == [("wave", {"who": "nix"})], fired
     print("plugin events OK")
+
+    # MCP: plugin tools are exposed by default and callable over HTTP.
+    from starlette.testclient import TestClient as McpClient
+    from llmbot.mcp import build_http_app, build_server
+    from llmbot.mcp_tools import select_tools
+
+    exposed = select_tools(None, allow_destructive=False, env={})
+    assert "dummy_greet" in [t["function"]["name"] for t in exposed]
+    token = "k" * 40
+    app = build_http_app(build_server(exposed), token.encode(), ["testserver"])
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {token}",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "dummy_greet", "arguments": {"name": "mcp"}}}
+    with McpClient(app) as client:
+        r = client.post("/mcp", json=call, headers=headers)
+        assert r.status_code == 200, r.text
+        assert r.json()["result"]["content"][0]["text"] == "Howdy, mcp!", r.text
+    print("plugin over MCP OK")
   '';
 in
 pkgs.runCommand "llmbot-plugin-loading" { } ''
