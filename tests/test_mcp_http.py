@@ -4,6 +4,8 @@
 # ruff: noqa: S101, ANN001, ANN201, ANN202, D102, PLR2004, PGH003
 # type: ignore
 
+import asyncio
+
 import pytest
 from starlette.testclient import TestClient
 
@@ -34,19 +36,32 @@ def _boom():
     raise RuntimeError(msg)
 
 
-@pytest.fixture
-def exposed():
-    """Exposed tools: the defaults plus a tool that always raises."""
-    boom = {
+def _where():
+    """Report whether this runs on an event loop thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return "worker thread"
+    return "event loop"
+
+
+def _fn(name, description):
+    return {
         "type": "function",
         "function": {
-            "name": "boom",
-            "description": "Always fails",
+            "name": name,
+            "description": description,
             "parameters": {"type": "object", "properties": {}},
         },
     }
-    tools.TOOLS.append(boom)
+
+
+@pytest.fixture
+def exposed():
+    """Exposed tools: the defaults plus a failing one and a thread probe."""
+    tools.TOOLS.extend([_fn("boom", "Always fails"), _fn("where", "Thread probe")])
     tools.TOOL_FUNCTIONS["boom"] = _boom
+    tools.TOOL_FUNCTIONS["where"] = _where
     return select_tools(None, allow_destructive=False, env={})
 
 
@@ -133,6 +148,10 @@ class TestProtocol:
         text = result["content"][0]["text"]
         assert text == "RuntimeError: upstream exploded"
         assert "Traceback" not in text
+
+    def test_tools_run_off_the_event_loop(self, client):
+        r = _rpc(client, "tools/call", {"name": "where", "arguments": {}})
+        assert r.json()["result"]["content"][0]["text"] == "worker thread"
 
     def test_missing_arguments(self, client):
         r = _rpc(client, "tools/call", {"name": "get_current_time"})
