@@ -68,9 +68,7 @@ class LlmbotMCPClient:
                     "function": {
                         "name": tool.name,
                         "description": tool.description,
-                        "parameters": tool.inputSchema.model_dump()
-                        if hasattr(tool.inputSchema, "model_dump")
-                        else tool.inputSchema,
+                        "parameters": tool.input_schema,
                     },
                 }
                 self.tools.append(ollama_tool)

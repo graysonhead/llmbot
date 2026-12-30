@@ -35,7 +35,7 @@ dependencies = [
   "icalendar",
   "jinja2",
   "jsonschema",
-  "mcp",
+  "mcp>=2.3,<3",
   "ollama",
   "python-multipart",
   "requests",
