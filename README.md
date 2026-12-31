@@ -201,6 +201,7 @@ For a working example, see `llmbot-plugin/` and `nix/tests/llmbot-plugin.nix` in
 `plugins/healthchecks` lets the LLM triage failing checks on a [Healthchecks](https://healthchecks.io) instance:
 
 - `hc_list_checks`, `hc_get_history` and `hc_get_failure_log` read checks and the logs sent with their pings.
+- `hc_update_window` changes a check's period and grace time.
 - `hc_rerun_job` starts the systemd unit behind a check. It only works for units listed in `units`, only while the check is down, and only if the job hasn't started again since it went down.
 
 ```nix
@@ -217,7 +218,7 @@ services.llmbot.plugins.healthchecks = {
 
 Checks are listed from the API, so a new one needs no configuration. To make a check rerunnable, its job names itself in the first line of the body it sends with its pings: `unit=restic-backups-home.service host=myhost`.
 
-The key must be the project's read-write key, because read-only keys can't fetch pings or logs. The plugin never changes anything in Healthchecks.
+The key must be the project's read-write key, because read-only keys can't fetch pings or logs. The plugin can't create, pause or delete checks.
 
 Rerunning needs two more things on the host: a polkit rule that lets the `llmbot` user start those units, and `AF_UNIX` in the service's `RestrictAddressFamilies` so `systemctl` can reach D-Bus.
 

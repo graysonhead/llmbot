@@ -24,6 +24,8 @@ def _check(slug, status="down", **extra):
         "started": False,
         "last_ping": DOWN_AT,
         "desc": "",
+        "timeout": 86400,
+        "grace": 3600,
         **extra,
     }
 
@@ -68,12 +70,16 @@ def server(monkeypatch):
         "checks/uuid-home/flips/": {"flips": [{"timestamp": DOWN_AT, "up": 0}]},
     }
 
-    def get(url, headers, timeout):
+    def request(method, url, headers, json, timeout):
         assert headers == {"X-Api-Key": "key"}
         assert timeout
+        if method == "POST":
+            check = url.rpartition("uuid-")[2]
+            responses["posted"] = (check, json)
+            return FakeResponse(_check(check) | json)
         return FakeResponse(responses[url.removeprefix(f"{URL}/api/v3/")])
 
-    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests, "request", request)
     return responses
 
 
@@ -113,7 +119,36 @@ def test_failure_log(call):
 
 def test_failure_log_without_failure_ping(call, server):
     server["checks/uuid-home/pings/"] = {"pings": []}
-    assert "didn't run" in call("hc_get_failure_log", check="home")
+    assert "hasn't run" in call("hc_get_failure_log", check="home")
+
+
+def test_failure_log_ignores_failures_before_last_success(call, server):
+    server["checks/uuid-home/pings/"] = {
+        "pings": [_ping(3, "success", "09:00:00", body=True), *FAILED_RUN]
+    }
+    assert "no failure since" in call("hc_get_failure_log", check="home")
+
+
+def test_update_window(call, server):
+    out = call("hc_update_window", check="home", period_hours=168)
+    assert out == "Home was period 24h, grace 1h. Now period 168h, grace 1h."
+    assert server["posted"] == ("home", {"timeout": 604800})
+
+
+@pytest.mark.parametrize(
+    "args", [{}, {"period_hours": 0}, {"grace_hours": 9000}, {"grace_hours": -1}]
+)
+def test_update_window_refuses_bad_values(call, server, args):
+    assert "Not changed" in call("hc_update_window", check="home", **args)
+    assert "posted" not in server
+
+
+def test_update_window_keeps_schedules(call, server):
+    server["checks/"] = {"checks": [_check("home", schedule="0 2 * * *")]}
+    assert "0 2 * * *" in call("hc_update_window", check="home", period_hours=1)
+    assert "posted" not in server
+    call("hc_update_window", check="home", grace_hours=2)
+    assert server["posted"] == ("home", {"grace": 7200})
 
 
 def test_history(call):
@@ -131,7 +166,7 @@ def test_api_error_is_reported(call, monkeypatch):
         msg = "refused"
         raise requests.ConnectionError(msg)
 
-    monkeypatch.setattr(requests, "get", fail)
+    monkeypatch.setattr(requests, "request", fail)
     assert "Error reaching Healthchecks" in call("hc_list_checks")
 
 
