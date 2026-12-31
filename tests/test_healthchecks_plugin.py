@@ -38,6 +38,7 @@ def _ping(n, kind, time, body=False):
 
 
 FAILED_RUN = [_ping(2, "fail", "08:00:27", body=True), _ping(1, "start", "08:00:00")]
+LOG = f"unit={UNIT} host=blue\nrepo already locked"
 
 
 class FakeResponse:
@@ -60,7 +61,10 @@ def server(monkeypatch):
     responses = {
         "checks/": {"checks": [_check("home"), _check("web"), _check("ok", "up")]},
         "checks/uuid-home/pings/": {"pings": FAILED_RUN},
-        "checks/uuid-home/pings/2/body": "repo already locked",
+        "checks/uuid-home/pings/2/body": LOG,
+        "checks/uuid-web/pings/": {"pings": []},
+        "checks/uuid-ok/pings/": {"pings": FAILED_RUN},
+        "checks/uuid-ok/pings/2/body": LOG,
         "checks/uuid-home/flips/": {"flips": [{"timestamp": DOWN_AT, "up": 0}]},
     }
 
@@ -85,7 +89,7 @@ def started(monkeypatch):
 def call(monkeypatch, server):  # noqa: ARG001
     """Call a registered tool by name."""
     monkeypatch.setenv("HEALTHCHECKS_API_KEY", "key")
-    spec = hc.register({"url": f"{URL}/", "jobs": {"home": UNIT, "ok": "ok.service"}})
+    spec = hc.register({"url": f"{URL}/", "host": "blue", "units": [UNIT]})
     assert {t["function"]["name"] for t in spec["tools"]} == set(spec["functions"])
     return lambda name, **kwargs: spec["functions"][name](**kwargs)
 
@@ -99,7 +103,7 @@ def test_list_shows_only_failing_by_default(call):
 
 def test_list_marks_rerunnable(call):
     home, web = call("hc_list_checks").splitlines()
-    assert home.endswith("can rerun: yes")
+    assert home.endswith(f"job: {UNIT} on blue; can rerun: yes")
     assert web.endswith("can rerun: no")
 
 
@@ -144,6 +148,20 @@ def test_rerun_refused(call, started, check, reason):
     assert not started
 
 
+@pytest.mark.parametrize(
+    "log",
+    [
+        f"unit={UNIT} host=green\nx",
+        "unit=sshd.service host=blue\nx",
+        f"some output\nunit={UNIT} host=blue",
+    ],
+)
+def test_rerun_refused_for_other_jobs(call, started, server, log):
+    server["checks/uuid-home/pings/2/body"] = log
+    assert "no job" in call("hc_rerun_job", check="home")
+    assert not started
+
+
 def test_rerun_only_once_per_failure(call, started, server):
     server["checks/uuid-home/pings/"] = {
         "pings": [
@@ -165,8 +183,12 @@ def test_rerun_allowed_for_a_new_failure(call, started, server):
         ]
     }
     server["checks/uuid-home/pings/"] = {
-        "pings": [_ping(4, "fail", "10:00:00"), _ping(3, "start", "09:59:00")]
+        "pings": [
+            _ping(4, "fail", "10:00:00", body=True),
+            _ping(3, "start", "09:59:00"),
+        ]
     }
+    server["checks/uuid-home/pings/4/body"] = LOG
     call("hc_rerun_job", check="home")
     assert started
 

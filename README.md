@@ -201,18 +201,21 @@ For a working example, see `llmbot-plugin/` and `nix/tests/llmbot-plugin.nix` in
 `plugins/healthchecks` lets the LLM triage failing checks on a [Healthchecks](https://healthchecks.io) instance:
 
 - `hc_list_checks`, `hc_get_history` and `hc_get_failure_log` read checks and the logs sent with their pings.
-- `hc_rerun_job` starts the systemd unit behind a check. It only works for checks listed in `jobs`, only while the check is down, and only if the job hasn't started again since it went down.
+- `hc_rerun_job` starts the systemd unit behind a check. It only works for units listed in `units`, only while the check is down, and only if the job hasn't started again since it went down.
 
 ```nix
 services.llmbot.plugins.healthchecks = {
   package = llmbot.lib.healthchecksPlugin;
   settings = {
     url = "https://healthchecks.example.net";
-    jobs.nightly-backup = "restic-backups-home.service";  # check slug = unit
+    host = config.networking.hostName;
+    units = [ "restic-backups-home.service" ];  # may be started
   };
   environmentFile = config.age.secrets.healthchecks-api.path;  # HEALTHCHECKS_API_KEY=...
 };
 ```
+
+Checks are listed from the API, so a new one needs no configuration. To make a check rerunnable, its job names itself in the first line of the body it sends with its pings: `unit=restic-backups-home.service host=myhost`.
 
 The key must be the project's read-write key, because read-only keys can't fetch pings or logs. The plugin never changes anything in Healthchecks.
 

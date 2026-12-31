@@ -3,15 +3,20 @@
 """llmbot plugin for triaging failing checks on a Healthchecks instance.
 
 Reads checks, pings and logs through the Healthchecks v3 API, and can start
-the systemd unit behind a check if that check is listed in the ``jobs``
-setting. Nothing in Healthchecks is ever modified.
+the systemd unit behind a check. Nothing in Healthchecks is ever modified.
 
-Settings: ``url`` (instance root) and ``jobs`` (check slug to systemd unit).
+A check is matched to its unit by the first line of its latest ping body,
+``unit=<name>.service host=<hostname>``, which the job sends itself. New checks
+need no configuration here.
+
+Settings: ``url`` (instance root), ``host`` (this machine's hostname) and
+``units`` (units that may be started).
 The project's read-write API key comes from ``HEALTHCHECKS_API_KEY``: a
 read-only key can't read pings or their logs.
 """
 
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from typing import Any
@@ -20,6 +25,7 @@ import requests  # type: ignore[import-untyped]
 
 _TIMEOUT = 10
 _MAX_LOG_CHARS = 12000
+_JOB_LINE = re.compile(r"unit=(\S+) host=(\S+)")
 
 
 class HealthchecksError(Exception):
@@ -29,11 +35,12 @@ class HealthchecksError(Exception):
 class Healthchecks:
     """The plugin's tools, bound to one Healthchecks project."""
 
-    def __init__(self, url: str, api_key: str, jobs: dict[str, str]) -> None:
-        """Remember the connection details and the rerunnable jobs."""
+    def __init__(self, url: str, api_key: str, host: str, units: list[str]) -> None:
+        """Remember the connection details and the units that may be started."""
         self.url = url.rstrip("/")
         self.api_key = api_key
-        self.jobs = jobs
+        self.host = host
+        self.units = units
 
     def _get(self, path: str) -> requests.Response:
         try:
@@ -75,8 +82,17 @@ class Healthchecks:
         flips = self._get(f"checks/{check['uuid']}/flips/").json()["flips"]
         return sorted(flips, key=lambda f: f["timestamp"], reverse=True)
 
+    def _job(self, check: dict[str, Any]) -> tuple[str, str] | None:
+        """Return the unit and host a check's job reported, if any."""
+        ping = next((p for p in self._pings(check) if p.get("body_url")), None)
+        if ping is None:
+            return None
+        body = self._get(f"checks/{check['uuid']}/pings/{ping['n']}/body").text
+        match = _JOB_LINE.fullmatch(body.partition("\n")[0].strip())
+        return (match[1], match[2]) if match else None
+
     def list_checks(self, *, failing_only: bool = True) -> str:
-        """List checks with their status and whether they can be rerun."""
+        """List checks with their status and the job behind each one."""
         checks = self._checks()
         if failing_only:
             checks = [c for c in checks if c["status"] == "down"]
@@ -85,10 +101,13 @@ class Healthchecks:
         lines = []
         for c in checks:
             running = ", running now" if c.get("started") else ""
-            rerun = "yes" if c["slug"] in self.jobs else "no"
+            job = self._job(c)
+            source = f"{job[0]} on {job[1]}" if job else "unknown"
+            rerun = "yes" if job and self._startable(*job) else "no"
             lines.append(
                 f"- {c['name']} (id: {c['slug'] or c['uuid']}): {c['status']}{running}; "
-                f"last ping {c['last_ping'] or 'never'}; can rerun: {rerun}"
+                f"last ping {c['last_ping'] or 'never'}; job: {source}; "
+                f"can rerun: {rerun}"
             )
             if c.get("desc"):
                 lines.append(f"  description: {c['desc']}")
@@ -132,10 +151,13 @@ class Healthchecks:
     def rerun_job(self, check: str) -> str:
         """Start the job behind a check that is down, once per failure."""
         c = self._find(check)
+        job = self._job(c)
+        if job is None or not self._startable(*job):
+            return f"Not rerun: {c['name']} has no job that can be started from here."
         refusal = self._rerun_refusal(c)
         if refusal:
             return f"Not rerun: {refusal}"
-        unit = self.jobs[c["slug"]]
+        unit = job[0]
         try:
             subprocess.run(  # noqa: S603
                 ["systemctl", "start", "--no-block", "--no-ask-password", "--", unit],  # noqa: S607
@@ -153,11 +175,12 @@ class Healthchecks:
             "to see whether it passed."
         )
 
+    def _startable(self, unit: str, host: str) -> bool:
+        return host == self.host and unit in self.units
+
     def _rerun_refusal(self, c: dict[str, Any]) -> str | None:
         """Return why a check's job must not be rerun, or None if it may be."""
         name = c["name"]
-        if c["slug"] not in self.jobs:
-            return f"{name} has no job that can be started from here."
         if c["status"] != "down":
             return f"{name} is {c['status']}, not down."
         went_down = next((f["timestamp"] for f in self._flips(c) if not f["up"]), None)
@@ -252,7 +275,10 @@ def _reports_errors(func: Callable[..., str]) -> Callable[..., str]:
 def register(settings: dict[str, Any]) -> dict[str, Any]:
     """Entry point called by llmbot with this plugin's settings."""
     hc = Healthchecks(
-        settings["url"], os.environ["HEALTHCHECKS_API_KEY"], settings.get("jobs", {})
+        settings["url"],
+        os.environ["HEALTHCHECKS_API_KEY"],
+        settings.get("host", ""),
+        settings.get("units", []),
     )
     return {
         "tools": TOOLS,
