@@ -11,6 +11,17 @@
       # Export the NixOS module
       nixosModules.default = import ./module.nix;
       nixosModule = self.nixosModules.default;
+
+      # Plugins shipped with llmbot, for services.llmbot.plugins.<name>.package
+      lib.healthchecksPlugin = ps: ps.buildPythonPackage {
+        pname = "llmbot-healthchecks";
+        version = "0.1.0";
+        format = "pyproject";
+        src = ./plugins/healthchecks;
+        build-system = [ ps.setuptools ];
+        dependencies = [ ps.requests ];
+        pythonImportsCheck = [ "llmbot_healthchecks" ];
+      };
     } //
     flake-utils.lib.eachDefaultSystem (system:
       let
@@ -120,6 +131,9 @@
           inherit pkgs;
           llmbot = package;
         };
+
+        checks.healthchecks-plugin =
+          self.lib.healthchecksPlugin pkgs.python3Packages;
 
         checks.mcp-module = import ./nix/tests/mcp-module.nix {
           inherit pkgs;

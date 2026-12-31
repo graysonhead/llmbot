@@ -23,6 +23,7 @@ paths = [
     "noxfile.py",
     "tests",
     "llmbot",
+    "plugins",
 ]
 
 

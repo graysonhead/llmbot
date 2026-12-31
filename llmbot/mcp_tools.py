@@ -33,7 +33,7 @@ READ_ONLY = (
     "count_letters",
     "get_current_time",
 )
-WRITES = ("*_create_*", "*_update_*")
+WRITES = ("*_create_*", "*_update_*", "*_rerun_*")
 
 
 def _names(group: list[dict[str, Any]]) -> frozenset[str]:

@@ -87,6 +87,9 @@ addopts = ["--doctest-modules"]
 
 testpaths = ["tests"]
 
+## Let tests import the plugins shipped in this repo:
+pythonpath = ["plugins/healthchecks"]
+
 ########################
 ## RUFF CONFIGURATION ##
 ########################

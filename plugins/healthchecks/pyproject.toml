@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llmbot-healthchecks"
+version = "0.1.0"
+description = "llmbot plugin for triaging failing Healthchecks checks"
+requires-python = ">=3.11"
+dependencies = ["requests"]
+
+[project.entry-points."llmbot.plugins"]
+healthchecks = "llmbot_healthchecks:register"
+
+[tool.setuptools]
+packages = ["llmbot_healthchecks"]
